@@ -153,3 +153,26 @@ def add_jetauto(world, car, config, source_model, poses):
     element(controller, "lidar_xyz", numbers(lidar_pose[:3, 3]))
     element(controller, "lidar_yaw", yaw)
     world.append(model)
+
+
+def add_vmas_car(world, car, config):
+    """Planar training-size collision box with the same ROS2 actuator/sensors.
+
+    No JetAuto CAD or wheels: one rectangular solid supplies ground contact.
+    Height is a rendering/contact choice; VMAS defines only a planar footprint.
+    """
+    from generate_world import box, element, inertia
+    length, width, height, mass = config["vehicle"]["length"], config["vehicle"]["width"], 0.06, 0.25
+    source = ET.Element("model", name="vmas_car")
+    link = element(source, "link", name="base_footprint")
+    inertia(link, mass, (mass * (width**2 + height**2) / 12,
+                         mass * (length**2 + height**2) / 12,
+                         mass * (length**2 + width**2) / 12), height / 2)
+    box(link, "vmas__base_link_visual", (length, width, height),
+        (0, 0, height / 2, 0, 0, 0), car["color"], True)
+    lidar_pose = np.eye(4)
+    lidar_pose[2, 3] = 0.10
+    add_jetauto(world, car, config, source, {"lidar_frame": lidar_pose})
+    visual = world.findall("model")[-1].find("link/visual/material")
+    for key in ("ambient", "diffuse"):
+        visual.find(key).text = " ".join(map(str, car["color"]))

@@ -95,10 +95,16 @@ def main():
                     raise RuntimeError("Inference startup failed; see " + str(runtime / "policy_worker.log"))
                 time.sleep(0.1)
             contract = json.loads(manifest.read_text())
+            if metadata["map"].get("show_policy_references", False):
+                subprocess.run(["docker", "exec", CONTAINER, "/bin/bash", "/workspace/ros2/run.sh", "references"],
+                               check=True, timeout=35)
             print(f"Policy {contract['checkpoint']}: {args.maneuver}; measured Gazebo states; "
                   f"spatial scale={args.space_scale}, time scale={contract['time_scale']}; dry-run={args.dry_run}", flush=True)
             print("Routes: " + ", ".join(name + "=" + route["maneuver"]
                                            for name, route in contract["vehicle_routes"].items()), flush=True)
+            print(f"Vehicle: {contract['vehicle_model']} {contract['vehicle_size_m']} m; "
+                  f"lane width={contract['lane_width_m']} m "
+                  f"({contract['lane_width_model_m']} model m; trained at {contract['training_lane_width_model_m']})", flush=True)
             command = ["docker", "exec", CONTAINER, "/bin/bash", "/workspace/ros2/run.sh", "policy",
                        "--duration", str(args.duration), "--speed-limit", str(args.speed_limit)]
             if args.dry_run:

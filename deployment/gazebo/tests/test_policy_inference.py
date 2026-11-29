@@ -8,6 +8,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from policy_contract import PROTOCOL
 
 
 @unittest.skipUnless(importlib.util.find_spec("torch") and importlib.util.find_spec("torchrl"), "Run in the sigmarl environment for checkpoint integration")
@@ -26,9 +27,9 @@ class ExternalInferenceTest(unittest.TestCase):
         cls.model.env.close()
 
     def request(self, session="test"):
-        return {"protocol": 1, "session": session, "seq": 1, "stamp": 1.0,
+        return {"protocol": PROTOCOL, "session": session, "seq": 1, "stamp": 1.0,
                 "states": {c["name"]: [c["x"], c["y"], c["yaw"], 0, 0, 0] for c in self.meta["cars"]},
-                "previous_commands": {c["name"]: [0, 0, 0] for c in self.meta["cars"]}}
+                "previous_actions": {c["name"]: [0, 0] for c in self.meta["cars"]}}
 
     def test_frozen_inference_never_steps_a_predicted_world(self):
         import torch
@@ -74,6 +75,26 @@ class ExternalInferenceTest(unittest.TestCase):
             self.model.infer(packet)
         self.assertEqual(self.model.frames, before)
 
+    def test_shared_physical_boundary_clearance_and_raw_previous_actions(self):
+        import torch
+        packet = self.request("physical-boundary")
+        packet["previous_actions"]["car_2"] = [0.65, 0.2]
+        result = self.model.infer(packet)
+        # Straight west approach: opposite edge is 1.5 lanes from lane center,
+        # near edge is half a lane away. Use actual width, including widened roads.
+        obs = result["observations"]["car_2"]
+        half_width = self.meta["vehicle"]["width"] / 2
+        lane = self.meta["lane_width"]
+        self.assertAlmostEqual(obs[8], (1.5 * lane - half_width) / 3 / 0.45, places=5)
+        self.assertAlmostEqual(obs[9], (0.5 * lane - half_width) / 3 / 0.45, places=5)
+        self.assertAlmostEqual(self.model.manifest["lane_width_model_m"], lane / 3)
+        torch.testing.assert_close(self.model.scenario.world.agents[2].action.u,
+                                   torch.tensor([[0.65, 0.2]]))
+        packet = self.request("old-packet")
+        del packet["previous_actions"]
+        with self.assertRaises(ValueError):
+            self.model.infer(packet)
+
     def test_default_policy_retains_each_cars_maneuver_and_reference(self):
         import torch
         self.assertEqual(self.model.route_indices, [car["route_index"] for car in self.meta["cars"]])
@@ -83,10 +104,40 @@ class ExternalInferenceTest(unittest.TestCase):
         refs = self.model.scenario.ref_paths_agent_related
         for i, car in enumerate(self.meta["cars"]):
             self.assertEqual(int(refs.path_id[0, i]), car["route_index"])
-            expected_end = [[-0.225, -2.5], [-2.5, 0.225], [2.5, -0.225], [0.225, 2.5]][i]
+            offset = self.meta["lane_width"] / 2
+            extent = self.meta["map"]["approach_extent"]
+            expected_end = [[-offset, -extent], [-extent, offset], [extent, -offset], [offset, extent]][i]
             last = int(refs.n_points_long_term[0, i]) - 1
             torch.testing.assert_close(refs.long_term[0, i, last] * self.model.space_scale,
                                        torch.tensor(expected_end), atol=1e-6, rtol=0)
+
+    def test_actor_observation_decodes_to_current_world_reference_points(self):
+        import torch
+        packet = self.request("reference-observation-audit")
+        result = self.model.infer(packet)
+        normalizer = self.model.scenario.normalizers.pos
+        for name in self.model.names:
+            state = packet["states"][name]
+            c, s = math.cos(state[2]), math.sin(state[2])
+            local = torch.tensor(result["observations"][name][1:7]).reshape(3, 2)
+            local *= normalizer * self.model.space_scale
+            world = local @ torch.tensor([[c, s], [-s, c]]) + torch.tensor(state[:2])
+            expected = torch.tensor(result["reference_points_model"][name]) * self.model.space_scale
+            torch.testing.assert_close(world, expected, atol=2e-6, rtol=0)
+        straight = torch.tensor(self.model.manifest["reference_paths_world_m"]["car_2"])
+        torch.testing.assert_close(straight[:, 1], torch.full_like(straight[:, 1], -self.meta["lane_width"] / 2))
+
+    def test_narrow_road_reference_file_rejected_for_widened_scene(self):
+        import copy
+        from policy_worker import ExternalPolicy
+        from local_junction import reference_routes
+        geometry = json.loads((ROOT / "generated/ros2/cpm_map.json").read_text())
+        geometry = copy.deepcopy(geometry)
+        geometry["routes"]["intersection"] = reference_routes(self.meta["lane_width"] * 2 / 3,
+                                                             self.meta["map"]["approach_extent"],
+                                                             self.meta["map"]["corner_radius"])
+        with self.assertRaisesRegex(ValueError, "lane width/turn geometry"):
+            ExternalPolicy(self.model_path, self.meta, geometry)
 
     def test_nearby_measured_motion_produces_online_nod_context(self):
         packet = self.request("nearby")

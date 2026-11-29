@@ -5,6 +5,9 @@ method, reusable repository details, or an earlier experiment.
 
 ## Current method
 
+- [`JETAUTO_JUNCTION_TRAINING.md`](current/JETAUTO_JUNCTION_TRAINING.md): Gazebo-layout
+  VMAS scene with JetAuto dimensions and acceleration limits, CPM_mixed random
+  spawning/routes, independent scratch-training profile and bounded validation.
 - [`POLICY_ROS2_BRIDGE.md`](current/POLICY_ROS2_BRIDGE.md): frozen reward7.38
   Actor/NOD inference from ROS2 Gazebo states, local route observations, bicycle
   action conversion, spatial/time scaling and bounded JetAuto control.

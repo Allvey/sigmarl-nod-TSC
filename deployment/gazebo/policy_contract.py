@@ -1,9 +1,14 @@
 """ROS/Torch independent units, wire format and simulation guard checks."""
 import json
 import math
+import hashlib
 
-PROTOCOL = 1
+PROTOCOL = 2
 MAX_PACKET = 1024 * 1024
+
+
+def json_sha256(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
 def send_packet(stream, packet):
@@ -25,7 +30,7 @@ def receive_packet(stream):
 
 
 def bicycle_twist(speed, steering, space_scale, time_scale, limits, speed_limit, lf=0.08, lr=0.08):
-    """Training action at CG -> base Twist; preserve beta and curvature at limits."""
+    """Ideal derivative for comparison; the actuator uses native_world_velocity."""
     if not all(math.isfinite(v) for v in (speed, steering, space_scale, time_scale, speed_limit)):
         raise ValueError("Nonfinite action or scaling")
     if min(space_scale, time_scale, speed_limit, lf, lr) <= 0:
@@ -41,10 +46,51 @@ def bicycle_twist(speed, steering, space_scale, time_scale, limits, speed_limit,
 
 
 def previous_action(command, space_scale, time_scale, lf=0.08, lr=0.08):
+    """Inverse of the ideal derivative only; not valid for damped native targets."""
     vx, vy, _ = command
     speed = math.copysign(math.hypot(vx, vy), vx) * time_scale / space_scale
     steering = math.atan((lf + lr) / lr * vy / vx) if abs(vx) > 1e-8 else 0.0
     return [speed, steering]
+
+
+def body_twist(world_velocity, heading):
+    """Keep a discrete VMAS world velocity constant as the robot rotates."""
+    vx, vy, wz = world_velocity
+    c, s = math.cos(heading), math.sin(heading)
+    return [c * vx + s * vy, -s * vx + c * vy, wz]
+
+
+def native_world_velocity(speed, steering, state, space_scale, time_scale,
+                          model_dt, drag, limits, speed_limit, lf=0.08, lr=0.08):
+    """One collision-free VMAS RK4 + World integration update, in physical units.
+
+    VMAS computes force from the old velocity, then applies drag before force.
+    Consequently v_next = RK4_delta / dt - drag * v_old, not ideal bicycle v.
+    The result is a WORLD-frame velocity held for one policy interval.
+    """
+    values = [speed, steering, *state, space_scale, time_scale, model_dt, drag, speed_limit]
+    if not all(math.isfinite(v) for v in values) or min(space_scale, time_scale, model_dt, speed_limit) <= 0 or not 0 <= drag <= 1:
+        raise ValueError("Invalid native dynamics state, action or scaling")
+    heading, vx, vy, wz = state[2:6]
+    beta = math.atan(lr / (lf + lr) * math.tan(steering))
+    omega = speed * math.cos(beta) * math.tan(steering) / (lf + lr)
+    angle = heading + beta
+    phase = omega * model_dt
+    c = (math.cos(angle) + 4 * math.cos(angle + phase / 2) + math.cos(angle + phase)) / 6
+    s = (math.sin(angle) + 4 * math.sin(angle + phase / 2) + math.sin(angle + phase)) / 6
+    hc, hs = math.cos(heading), math.sin(heading)
+    scale = space_scale / time_scale
+    target = [scale * speed * c - drag * (hc * vx - hs * vy),
+              scale * speed * s - drag * (hs * vx + hc * vy),
+              omega / time_scale - drag * wz]
+    # World clamps translational speed to the agent's max_speed=1 model m/s.
+    factor = min(1.0, scale / max(math.hypot(*target[:2]), 1e-12))
+    target[:2] = [v * factor for v in target[:2]]
+    command = body_twist(target, heading)
+    factor = min(1.0, speed_limit / max(math.hypot(*target[:2]), 1e-12))
+    for value, key in zip(command, ("max_speed", "max_lateral_speed", "max_yaw_rate")):
+        factor = min(factor, limits[key] / max(abs(value), 1e-12))
+    return [v * factor for v in target]
 
 
 def footprint(state, length, width, padding=0):

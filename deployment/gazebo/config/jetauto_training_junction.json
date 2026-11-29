@@ -1,0 +1,6 @@
+{
+  "extends": "vmas_local_junction.json",
+  "robot_type": "jetauto",
+  "hardware": {"controller": "Jetson Orin Nano Super 4GB", "lidar": "SLAMTEC A1"},
+  "vehicle": {"length": 0.302, "width": 0.26, "tag_height": 0.35}
+}

@@ -603,6 +603,9 @@ class DeterministicSafetySampler:
             p.is_challenging_initial_state_buffer = False
             p.num_vmas_envs = parameters.safety_value_num_envs
             scenario = ScenarioRoadTraffic()
+            # Shadow transitions must not be mixed into the primary Actor's
+            # task-reward/traffic telemetry file.
+            scenario.reward_telemetry_enabled = False
             scenario.parameters = p
             self.starts = SafetyStartBuffer(p) if p.safety_value_challenging_fraction else None
             if self.starts is not None:

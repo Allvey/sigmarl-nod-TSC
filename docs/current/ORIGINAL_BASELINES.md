@@ -7,6 +7,10 @@
 
 ## 实现边界
 
+JetAuto 局部路口另有[同场景 XP-MARL 训练入口](JETAUTO_JUNCTION_TRAINING.md#xp-marl-同场景训练)：
+它保留原版算法，通过环境适配器加载本项目的三车 JetAuto 场景。
+下文关于“原版训练环境不做适配”的说明针对默认 CPM 基线配置，不包含这个显式选择的新场景。
+
 原版代码位于 `baselines/original_sigmarl/upstream/`，来自官方 SigmaRL 标签
 `1.2.0`，提交 `5fe715bdfba4ff3e33d901d69dfa220f1222c060`。
 35 个官方文件按字节保留，SHA256 清单见同级 `provenance.json`；原版 MIT

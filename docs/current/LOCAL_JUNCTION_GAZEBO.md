@@ -1,8 +1,15 @@
-# CPM 局部双车道路口：三台 JetAuto
+# CPM 局部双车道路口：三车对照实验
 
 当前 Gazebo 默认场景为 `CPM_mixed_local_2lane`：保留 CPM_mixed 的路口交互实验形式，
-道路改为双向共两车道（每个方向一条），四个方向只保留短引道。三台 JetAuto 的生成、
+道路改为双向共两车道（每个方向一条），四个方向只保留短引道。三台车辆的生成、
 通行和退出都发生在这个局部区域，没有外围环路。
+
+当前默认车辆已切换为 `vmas_local_junction.json` 的训练尺寸矩形车：48×24 cm，
+按场地三倍比例换算回 VMAS 为 16×8 cm。每车只有一个同尺寸盒体碰撞几何，
+不加载 JetAuto CAD 或车轮。盒体高度 6 cm 仅供显示与地面接触，原 VMAS 模型只有平面长宽。
+三车、混合路线、非对称起点、道路、执行器参数和 `reward7.38` 权重保持一致。
+随后按要求将默认单车道从 45 cm 加宽 50% 至 67.5 cm，总路宽为 1.35 m；
+车辆仍为 48×24 cm，不随道路再次放大，弯道连接、出生横向坐标和边界检查随新路宽重新生成。
 
 这是按实车尺寸重新构建的简化路口，使用解析几何生成，**不是原 CPM XML 的等比例裁剪**。
 原始训练地图、`utilities/constants.py` 和模型权重没有改动。
@@ -23,11 +30,20 @@ bash deployment/gazebo/launch_jetauto.sh gui
 bash deployment/gazebo/launch_jetauto.sh
 ```
 
-默认启动一个**规则通行演示**，使用仿真真值跟踪路线：车辆接近路口后排队，
+当前默认启动后车辆静止，另开终端执行 `policy --duration 60` 启动模型。
+可用 `demo-start` 启动独立的**规则通行演示**，使用仿真真值跟踪路线：车辆接近路口后排队，
 中央冲突区域一次允许一辆车通过；驶至短引道终点后停车并重新放回原来向的入口。
 各车从配置的初始路线开始，循环直行、左转、右转，方便持续检查地图和传感器。
 这里的入口重置是规则演示的仿真车流回收。要改由已有 Actor/NOD 权重控制，使用
 [策略 ROS2 桥接](POLICY_ROS2_BRIDGE.md)；两者均尚未使用相机定位闭环。
+
+如需恢复 JetAuto，先停止当前容器，再执行：
+
+```bash
+bash deployment/gazebo/launch_jetauto.sh gui --config jetauto_local_junction.json
+```
+
+切回训练尺寸车辆同理使用 `gui --config vmas_local_junction.json`，或直接使用默认 `gui`。
 
 另开终端操作：
 
@@ -52,15 +68,16 @@ bash deployment/gazebo/launch_jetauto.sh drive --car car_2 --vx 0.15 --duration 
 
 ## 尺寸、标线与路线
 
-配置文件为 [`jetauto_local_junction.json`](../../deployment/gazebo/config/jetauto_local_junction.json)，
-继承 JetAuto A1 的机械模型、雷达和 ROS2 接口参数。
+当前配置文件为 [`vmas_local_junction.json`](../../deployment/gazebo/config/vmas_local_junction.json)，
+继承局部路口的地图与接口，改用训练尺寸矩形车和加宽道路。
+历史 JetAuto 配置仍为 `jetauto_local_junction.json`，保留原 45 cm 单车道。
 
 | 配置项 | 数值 |
 | --- | --- |
 | 地板范围 | 6×6 米，中心为 `map` 原点 |
 | 道路及车辆活动范围 | X、Y 均为 −2.5～2.5 米，十字形道路 |
 | 车道数 | 每条道路双向共 2 条，每方向 1 条 |
-| 单车道宽 / 总路宽 | 0.45 / 0.90 米 |
+| 单车道宽 / 总路宽 | 0.675 / 1.35 米 |
 | 路缘圆角半径 | 0.35 米 |
 | 演示目标速度 | 0.20 m/s |
 | 待行位置 | 距中心 1.35 米 |
@@ -68,7 +85,7 @@ bash deployment/gazebo/launch_jetauto.sh drive --car car_2 --vx 0.15 --duration 
 | 退出位置 | 对应引道纵向距中心约 2.10 米 |
 | 俯拍相机 | 高 5.5 米，2048×2048，水平视场角 1.1 rad，目标 10 Hz |
 | 地面 Tag | ID 0～3，位于 (±2.7, ±2.7)，边长 0.20 米 |
-| 车顶 Tag | ID 10～12，边长 0.16 米，安装高度参数 0.35 米 |
+| 车顶 Tag | ID 10～12，边长 0.16 米，安装高度参数 0.16 米 |
 
 道路为灰色，外侧边界为白色实线，双向分隔为黄色虚线。路口中央留空；
 规划使用的转弯边界不会画到地面上，避免出现截图中的交叉线网。
@@ -80,9 +97,9 @@ bash deployment/gazebo/launch_jetauto.sh drive --car car_2 --vx 0.15 --duration 
 
 | 车辆 | 来向 | 动作 | 路线索引 | 起点 (X, Y)，米 | 沿引道距中心 |
 | --- | --- | --- | --- | --- | --- |
-| `car_0` | 东 | 左转，驶向南 | 1 | (2.10, 0.225) | 2.10 米 |
-| `car_1` | 北 | 右转，驶向西 | 5 | (−0.225, 1.75) | 1.75 米 |
-| `car_2` | 西 | 直行，驶向东 | 6 | (−1.95, −0.225) | 1.95 米 |
+| `car_0` | 东 | 左转，驶向南 | 1 | (2.10, 0.3375) | 2.10 米 |
+| `car_1` | 北 | 右转，驶向西 | 5 | (−0.3375, 1.75) | 1.75 米 |
+| `car_2` | 西 | 直行，驶向东 | 6 | (−1.95, −0.3375) | 1.95 米 |
 
 `spawn_distance` 是沿整条路线从场地边缘起点前进的弧长，三车分别为 0.40、0.75、0.55 米。
 采用固定的不对称布置，便于重复比较模型表现；每次 `reset` 或启动 `policy` 都恢复这组位置。
@@ -119,3 +136,30 @@ deployment/gazebo/runtime/ros2/traffic.log            演示日志
 0～3、10～13 共八个 Tag，四台 A1 各输出 360 点扫描。四车分别完成直行、左转、右转及入口回收，
 该轮运行中车中心坐标绝对值最大约 2.081 米，最小两车中心距约 0.450 米，无演示范围故障。
 另验证暂停、四车复位和 `car_3` 手动前进、横移、旋转及断流停车。
+
+## 车辆尺寸对照
+
+原 VMAS 训练车由 `utilities/constants.py` 的 `AGENTS` 定义，长宽为 16×8 cm。
+当前地图放大三倍，对应的等比例训练车应为 48×24 cm；Gazebo JetAuto 的检查矩形为
+30.2×26 cm，长度比前者短 37.1%，宽度多 8.3%。45 cm 单车道内居中时，
+等比例训练车每侧余量为 10.5 cm，JetAuto 为 9.5 cm。
+当前外部状态镜像已将 JetAuto 长宽除以三，使用 10.07×8.67 cm 的训练坐标外廓，
+但所加载的权重仍由原 16×8 cm 车辆训练得到。
+
+生成尺寸叠加图，并在正在运行的 Gazebo 东北角空白区域添加参考展示板：
+
+```bash
+/usr/bin/python3 deployment/gazebo/compare_vehicle_sizes.py --spawn
+
+# 仅移除展示板
+/usr/bin/python3 deployment/gazebo/compare_vehicle_sizes.py --remove
+```
+
+展示板从上到下为蓝色 48×24 cm 训练车参考矩形、官方 JetAuto 视觉模型、
+橙色 16×8 cm 原训练车参考矩形。VMAS 车辆为平面模型，参考矩形的厚度仅用于显示。
+展示板没有碰撞体、传感器、Tag 或 ROS 控制接口，不参与车辆策略。
+它是临时生成的模型，重启容器后需再次添加；重复 `--spawn` 会替换同名展示板。
+不带参数只生成对照文件，不连接 Gazebo。
+
+图片与数据位于 `deployment/gazebo/runtime/ros2/vehicle_size_comparison/`：
+`size_comparison.png`、`size_comparison.svg`、`dimensions.json` 和 `comparison.sdf`。

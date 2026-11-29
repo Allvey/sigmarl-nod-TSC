@@ -23,7 +23,10 @@ class MapManager:
 
     def _parse_map_file(self):
         # Get map data
-        if "CPM" in self._scenario_type:
+        if self._scenario_type == "CPM_mixed_jetauto":
+            from utilities.parse_gazebo_junction import ParseGazeboJunction
+            map_parser = ParseGazeboJunction(scenario_type=self._scenario_type, device=self._device)
+        elif "CPM" in self._scenario_type:
             # Load the map data of the CPM Lab
             map_parser = ParseXML(
                 scenario_type=self._scenario_type,

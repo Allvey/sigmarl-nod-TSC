@@ -13,11 +13,23 @@ sys.path.insert(0, str(ROOT))
 from configuration import load_config
 from cpm_map import sample_route, write_mesh
 from generate_world import tag_cells, validate
-from local_junction import inside_road, prepare, project_route, route_length, select_route_indices
+from local_junction import inside_road, prepare, project_route, route_length, select_route_indices, shared_road_boundaries
 from tag_detection import detect_tags
 
 
 class LocalJunctionTest(unittest.TestCase):
+    def test_shared_boundaries_follow_actual_road_perimeter(self):
+        for route in self.data["routes"]["intersection"]:
+            left, right = shared_road_boundaries(route, 0.45, 2.5, 0.35)
+            for boundary in (left, right):
+                for a, b in zip(boundary[:-1], boundary[1:]):
+                    middle = (a + b) / 2
+                    self.assertTrue(inside_road(middle, 0.451, 2.501, 0.35))
+                    self.assertFalse(inside_road(middle, 0.449, 2.499, 0.35))
+        left, right = shared_road_boundaries(self.data["routes"]["intersection"][6], 0.45, 2.5, 0.35)
+        np.testing.assert_allclose(left[0], [-2.5, 0.45], atol=1e-12)
+        np.testing.assert_allclose(right[0], [-2.5, -0.45], atol=1e-12)
+
     @classmethod
     def setUpClass(cls):
         cls.config, cls.data = prepare(load_config(ROOT / "config/jetauto_local_junction.json"))

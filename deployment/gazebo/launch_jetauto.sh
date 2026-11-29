@@ -12,14 +12,15 @@ image_name=sigmarl-jetauto:humble
 container_name=sigmarl-jetauto-humble
 case "$action" in
   policy) exec /usr/bin/python3 "$task_root/run_policy.py" "$@" ;;
+  references) exec docker exec "$container_name" /bin/bash /workspace/ros2/run.sh references "$@" ;;
   stop) exec docker stop "$container_name" ;;
   check|test|drive|reset|demo-start|demo-stop|policy-stop|policy-status)
     exec docker exec "$container_name" /bin/bash /workspace/ros2/run.sh tools "$action" "$@" ;;
   run|gui|build) ;;
-  --help|-h) echo "Usage: bash deployment/gazebo/launch_jetauto.sh [run|gui|build] [--config NAME] | check|test|drive|reset|demo-start|demo-stop|policy|policy-stop|policy-status|stop"; exit 0 ;;
-  *) echo "Usage: bash deployment/gazebo/launch_jetauto.sh [run|gui|build] [--config NAME] | check|test|drive|reset|demo-start|demo-stop|policy|policy-stop|policy-status|stop" >&2; exit 2 ;;
+  --help|-h) echo "Usage: bash deployment/gazebo/launch_jetauto.sh [run|gui|build] [--config NAME] | check|test|drive|reset|demo-start|demo-stop|policy|policy-stop|policy-status|references [--clear]|stop"; exit 0 ;;
+  *) echo "Usage: bash deployment/gazebo/launch_jetauto.sh [run|gui|build] [--config NAME] | check|test|drive|reset|demo-start|demo-stop|policy|policy-stop|policy-status|references [--clear]|stop" >&2; exit 2 ;;
 esac
-profile=jetauto_local_junction.json
+profile=vmas_local_junction.json
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --config) profile="${2:?--config requires a profile filename}"; shift 2 ;;
@@ -39,7 +40,8 @@ fi
 if ! docker image inspect "$image_name" >/dev/null 2>&1; then
   docker build --build-arg "USER_ID=$(id -u)" --build-arg "GROUP_ID=$(id -g)" -t "$image_name" "$task_root/ros2"
 fi
-if [[ ! -f "$task_root/generated/vendor/jetauto_description/provenance.json" ]]; then
+robot_type="$(/usr/bin/python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from configuration import load_config; print(load_config(sys.argv[1] + "/config/" + sys.argv[2]).get("robot_type", ""))' "$task_root" "$profile")"
+if [[ "$robot_type" == jetauto && ! -f "$task_root/generated/vendor/jetauto_description/provenance.json" ]]; then
   /usr/bin/python3 "$task_root/fetch_jetauto.py"
 fi
 mkdir -p "$task_root/runtime/ros2"
@@ -56,7 +58,7 @@ if [[ "$action" == gui ]]; then
   options+=(--env "DISPLAY=$DISPLAY" --env XAUTHORITY=/workspace/runtime/ros2/xauthority
     --mount type=bind,src=/tmp/.X11-unix,dst=/tmp/.X11-unix,readonly)
 fi
-echo "JetAuto Orin Nano Super 4GB + A1 / ROS2 Humble. Container: $container_name"
+echo "ROS2 Humble / Gazebo. Container: $container_name"
 echo "Scene profile: $profile"
 echo "In another terminal: bash deployment/gazebo/launch_jetauto.sh check"
 exec docker run "${options[@]}" "$image_name" "$action" "$@"

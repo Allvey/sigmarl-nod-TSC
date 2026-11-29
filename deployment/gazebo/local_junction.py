@@ -4,7 +4,10 @@ import math
 
 import numpy as np
 
-from cpm_map import sample_route
+if __package__:
+    from .cpm_map import sample_route
+else:
+    from cpm_map import sample_route
 
 
 def rotate(points, angle):
@@ -37,6 +40,20 @@ def reference_routes(width, extent, radius):
     return routes
 
 
+def validate_reference_routes(metadata, geometry):
+    """Reject an old route file even when its route indices still match."""
+    expected = reference_routes(metadata["lane_width"], metadata["map"]["approach_extent"],
+                                metadata["map"]["corner_radius"])
+    actual = geometry.get("routes", {}).get("intersection", [])
+    if len(actual) != len(expected):
+        raise ValueError("Reference route count disagrees with the current junction")
+    for before, now in zip(actual, expected):
+        points = np.asarray(before.get("center_line", []), dtype=float)
+        target = np.asarray(now["center_line"])
+        if (before.get("index"), before.get("approach"), before.get("maneuver")) != (now["index"], now["approach"], now["maneuver"]) or points.shape != target.shape or not np.allclose(points, target, atol=1e-8, rtol=0):
+            raise ValueError("Reference routes disagree with current lane width/turn geometry; regenerate and restart Gazebo")
+
+
 def inside_road(point, width, extent, radius):
     x, y = abs(point[0]), abs(point[1])
     if x > extent or y > extent:
@@ -59,6 +76,37 @@ def project_route(point, points):
 
 def route_length(points):
     return float(np.linalg.norm(np.diff(np.asarray(points), axis=0), axis=1).sum())
+
+
+def shared_road_boundaries(route, width, extent, radius):
+    """Split the actual road perimeter into the route's left/right boundary.
+
+    Adjacent lanes share the outer road edge. The opposing-lane divider is
+    paint, not an impassable edge. Unused arm ends remain at the arena limit.
+    No offset curve or chord through the drivable intersection is introduced.
+    """
+    corner = width + radius
+    theta = np.linspace(math.pi / 2, 0, 33)
+    arc = np.column_stack((-corner + radius * np.cos(theta), -corner + radius * np.sin(theta)))
+    quadrant = np.vstack(([-extent, -width], arc, [-width, -extent]))
+    perimeter = np.concatenate([rotate(quadrant, angle) for angle in (0, math.pi / 2, math.pi, 3 * math.pi / 2)])
+    line = np.asarray(route["center_line"])
+    ends = []
+    for point, direction in ((line[0], line[1] - line[0]), (line[-1], line[-1] - line[-2])):
+        normal = np.array([-direction[1], direction[0]]) / np.linalg.norm(direction)
+        # Project the lane endpoint onto the left/right physical road edge.
+        axis = int(np.argmax(np.abs(normal)))
+        left, right = point.copy(), point.copy()
+        left[axis], right[axis] = math.copysign(width, normal[axis]), -math.copysign(width, normal[axis])
+        ends.append((left, right))
+    def chain(start, end, step):
+        i = int(np.argmin(np.linalg.norm(perimeter - start, axis=1)))
+        j = int(np.argmin(np.linalg.norm(perimeter - end, axis=1)))
+        indices = [i]
+        while indices[-1] != j:
+            indices.append((indices[-1] + step) % len(perimeter))
+        return perimeter[indices]
+    return chain(ends[0][0], ends[1][0], -1), chain(ends[0][1], ends[1][1], 1)
 
 
 def select_route_indices(cars, routes, maneuver="configured"):

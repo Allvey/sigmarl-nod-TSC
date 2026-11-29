@@ -7,6 +7,7 @@ import os
 import sys
 import time
 import random
+import math
 from termcolor import colored, cprint
 
 # Add project root to system path if you want to run this file directly
@@ -69,9 +70,10 @@ from utilities.helper_scenario import (
 from utilities.map_manager import MapManager
 
 from utilities.constants import SCENARIOS, AGENTS
+from utilities.jetauto_reward import JetAutoRewardMixin
 
 
-class ScenarioRoadTraffic(BaseScenario):
+class _RoadTrafficCore(BaseScenario):
     """
     This scenario aims to design an MARL framework with information-dense observation design to enable fast training and to empower agents the ability to generalize to unseen scenarios.
 
@@ -113,12 +115,18 @@ class ScenarioRoadTraffic(BaseScenario):
         """
         Initialize parameters.
         """
+        # Preserve legacy layouts' existing defaults; the new scene opts into
+        # its own geometry/vehicle normalizers rather than the CPM defaults.
+        default_scene = getattr(getattr(self, "parameters", None), "scenario_type", "CPM_mixed")
+        if default_scene != "CPM_mixed_jetauto":
+            default_scene = "CPM_mixed"
         scenario_type = kwargs.pop(
-            "scenario_type", "CPM_mixed"
+            "scenario_type", default_scene
         )  # Scenario type. See all scenario types in SCENARIOS in utilities/constants
         self.n_agents = SCENARIOS[scenario_type]["n_agents"]  # Number of agents
-        self.agent_width = AGENTS["width"]  # The width of the agent in [m]
-        self.agent_length = AGENTS["length"]  # The length of the agent in [m]
+        self.vehicle_profile = SCENARIOS[scenario_type].get("vehicle", AGENTS)
+        self.agent_width = self.vehicle_profile["width"]
+        self.agent_length = self.vehicle_profile["length"]
         lane_width = SCENARIOS[scenario_type][
             "lane_width"
         ]  # The (rough) width of each lane in [m]
@@ -242,10 +250,10 @@ class ScenarioRoadTraffic(BaseScenario):
         self.world_x_dim = layout["world_x_dim"]
         self.world_y_dim = layout["world_y_dim"]
 
-        self.render_origin = [
+        self.render_origin = layout.get("render_origin", [
             self.world_x_dim / 2,
             self.world_y_dim / 2,
-        ]
+        ])
 
         self.viewer_size = tuple(layout.get("viewer_size", (
             int(self.world_x_dim * self.resolution_factor),
@@ -265,11 +273,11 @@ class ScenarioRoadTraffic(BaseScenario):
         self.max_steering_angle = kwargs.pop(
             "max_steering_angle",
             torch.deg2rad(
-                torch.tensor(AGENTS["max_steering"], device=device, dtype=torch.float32)
+                torch.tensor(self.vehicle_profile["max_steering"], device=device, dtype=torch.float32)
             ),
         )  # Maximum allowed steering angle in degree
         self.max_speed = kwargs.pop(
-            "max_speed", AGENTS["max_speed"]
+            "max_speed", self.vehicle_profile["max_speed"]
         )  # Maximum allowed speed in [m/s]
 
         n_points_nearing_boundary = kwargs.pop(
@@ -347,6 +355,8 @@ class ScenarioRoadTraffic(BaseScenario):
             )
 
         # Logs
+        if self.parameters.scenario_type == "CPM_mixed_jetauto" and list(self.parameters.cpm_scenario_probabilities) != [1., 0., 0.]:
+            raise ValueError("The local JetAuto road has intersection routes only; use cpm_scenario_probabilities=[1,0,0]")
         if self.parameters.is_testing_mode:
             print(colored(f"[INFO] Testing mode", "red"))
         print(colored(f"[INFO] Scenario type: {self.parameters.scenario_type}", "red"))
@@ -412,11 +422,13 @@ class ScenarioRoadTraffic(BaseScenario):
             scenario_type=self.parameters.scenario_type,
             device=device,
         )
-        self.road_boundary_collision = (
-            RoadBoundaryCollision.from_asset(
-                SCENARIOS[self.parameters.scenario_type]["geometry_asset_path"], device=device)
-            if self.road_collision_mode == "road_edges" else None
-        )
+        self.road_boundary_collision = None
+        if self.road_collision_mode == "road_edges":
+            if hasattr(self.map.parser, "collision_regions"):
+                self.road_boundary_collision = RoadBoundaryCollision(self.map.parser.collision_regions, device=device)
+            else:
+                self.road_boundary_collision = RoadBoundaryCollision.from_asset(
+                    SCENARIOS[self.parameters.scenario_type]["geometry_asset_path"], device=device)
 
         cprint("[INFO] Map parsed.", "blue")
         # Determine the maximum number of points on the reference path
@@ -425,7 +437,7 @@ class ScenarioRoadTraffic(BaseScenario):
             max_ref_path_points = (
                 max(
                     [
-                        ref_p["center_line"].shape[0]
+                        max(ref_p[key].shape[0] for key in ("center_line", "left_boundary_shared", "right_boundary_shared"))
                         for ref_p in self.map.parser.reference_paths_intersection
                         + self.map.parser.reference_paths_merge_in
                         + self.map.parser.reference_paths_merge_out
@@ -439,7 +451,7 @@ class ScenarioRoadTraffic(BaseScenario):
             max_ref_path_points = (
                 max(
                     [
-                        ref_p["center_line"].shape[0]
+                        max(ref_p[key].shape[0] for key in ("center_line", "left_boundary_shared", "right_boundary_shared"))
                         for ref_p in self.map.parser.reference_paths
                     ]
                 )
@@ -1000,7 +1012,7 @@ class ScenarioRoadTraffic(BaseScenario):
             mask_zero=torch.tensor(0, device=device, dtype=torch.float32),
             mask_one=torch.tensor(1, device=device, dtype=torch.float32),
             reset_agent_min_distance=torch.tensor(
-                AGENTS["length"] ** 2 + self.agent_width**2,
+                self.agent_length ** 2 + self.agent_width**2,
                 device=device,
                 dtype=torch.float32,
             ).sqrt()
@@ -1064,7 +1076,11 @@ class ScenarioRoadTraffic(BaseScenario):
 
     def _init_world(self, batch_dim: int, device: torch.device):
         # Make world
-        world = World(
+        world_class = World
+        if self.parameters.scenario_type == "CPM_mixed_jetauto":
+            from utilities.gazebo_planar_bicycle import GazeboActuatorWorld
+            world_class = GazeboActuatorWorld
+        world = world_class(
             batch_dim,
             device,
             x_semidim=torch.tensor(
@@ -1080,9 +1096,19 @@ class ScenarioRoadTraffic(BaseScenario):
     def _init_agents(self, world):
         # Create agents
         for i in range(self.n_agents):
+            jetauto = self.parameters.scenario_type == "CPM_mixed_jetauto"
+            if jetauto:
+                from utilities.gazebo_planar_bicycle import GazeboPlanarBicycle
+                layout = SCENARIOS[self.parameters.scenario_type]
+                dynamics = GazeboPlanarBicycle(world, self.map.parser.config["vehicle"],
+                                               layout["space_scale"], layout["time_scale"])
+            else:
+                dynamics = KinematicBicycle(world, width=self.agent_width,
+                    l_f=self.vehicle_profile["l_f"], l_r=self.vehicle_profile["l_r"],
+                    max_steering_angle=self.max_steering_angle, integration="rk4")
             agent = Agent(
                 name=f"agent_{i}",
-                shape=Box(length=AGENTS["length"], width=AGENTS["width"]),
+                shape=Box(length=self.agent_length, width=self.agent_width),
                 color=tuple(colors[i % len(colors)]),
                 alpha=1.0,
                 collide=False,
@@ -1092,15 +1118,11 @@ class ScenarioRoadTraffic(BaseScenario):
                     self.max_steering_angle,
                 ],  # Control command serves as velocity command
                 u_multiplier=[1, 1],
-                max_speed=self.max_speed,
-                dynamics=KinematicBicycle(  # Use the kinematic bicycle model for each agent
-                    world,
-                    width=AGENTS["width"],
-                    l_f=AGENTS["l_f"],
-                    l_r=AGENTS["l_r"],
-                    max_steering_angle=self.max_steering_angle,
-                    integration="rk4",  # one of {"euler", "rk4"}
-                ),
+                # Actor command range stays 1; actuator transients may have a
+                # slightly greater norm when its body components change.
+                max_speed=math.hypot(dynamics.max_x, dynamics.max_y) if jetauto else self.max_speed,
+                drag=0. if jetauto else None,
+                dynamics=dynamics,
             )
             world.add_agent(agent)
 
@@ -1270,7 +1292,7 @@ class ScenarioRoadTraffic(BaseScenario):
         self, env_i, is_reset_single_agent, agent_index, initial_state=None
     ):
         # Get the center line and boundaries of the long-term reference path for each agent
-        if self.parameters.scenario_type == "CPM_mixed":
+        if self.parameters.scenario_type.startswith("CPM_mixed"):
             if initial_state is not None:
                 scenario_id = int(initial_state[0, 5])
             elif is_reset_single_agent:
@@ -1375,7 +1397,7 @@ class ScenarioRoadTraffic(BaseScenario):
 
                 num_points = ref_path["center_line"].shape[0]
 
-                if self.parameters.scenario_type == "CPM_mixed":
+                if self.parameters.scenario_type.startswith("CPM_mixed"):
                     # In the mixed scenarios of the CPM case, we aovid using the beginning part of a path, making agents encounter each other more frequently. Additionally, We avoid initializing agents to be at a very end of a path.
                     start_point_idx = 6
                     end_point_idx = int(num_points / 2)
@@ -1440,7 +1462,7 @@ class ScenarioRoadTraffic(BaseScenario):
             rot_start = ref_path["center_line_yaw"][random_point_id]
             vel_start_abs = (
                 torch.rand(1, dtype=torch.float32, device=self.world.device)
-                * agents[i_agent].max_speed
+                * self.max_speed
             )  # Random initial velocity
             if self.parameters.is_testing_mode and i_agent in getattr(self, 'testing_rule_profiles', {}):
                 vel_start_abs.zero_()
@@ -3797,6 +3819,10 @@ class ScenarioRoadTraffic(BaseScenario):
             geoms.append(geom)
 
         return geoms
+
+
+class ScenarioRoadTraffic(JetAutoRewardMixin, _RoadTrafficCore):
+    """Traffic environment with shared, versioned JetAuto reward corrections."""
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ from std_srvs.srv import SetBool
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from local_junction import inside_road, project_route, route_length
-from policy_contract import (PROTOCOL, atomic_json, bicycle_twist, footprint,
+from policy_contract import (PROTOCOL, atomic_json, body_twist, native_world_velocity, footprint, json_sha256,
                              receive_packet, rectangles_overlap, send_packet)
 
 
@@ -35,6 +35,8 @@ class PolicyBridge(Node):
         if hashlib.sha256(metadata_path.read_bytes()).hexdigest() != self.manifest["scene_sha256"]:
             raise ValueError("Inference worker and ROS2 scene configurations disagree")
         geometry = json.loads((ROOT / "generated/ros2/cpm_map.json").read_text())
+        if json_sha256(geometry) != self.manifest["geometry_sha256"]:
+            raise ValueError("ROS2 and policy worker loaded different reference geometry")
         self.routes = geometry["routes"]["intersection"]
         self.names = [c["name"] for c in self.config["cars"]]
         self.controlled = set(args.cars or self.names)
@@ -43,6 +45,10 @@ class PolicyBridge(Node):
         self.session = uuid.uuid4().hex
         self.states, self.stamps, self.received, self.publishers_by_car = {}, {}, {}, {}
         self.commands = {name: [0.0, 0.0, 0.0] for name in self.names}
+        if self.manifest["protocol"] != PROTOCOL or self.manifest["dynamics"]["substeps"] != 1:
+            raise ValueError("Unsupported native dynamics contract")
+        self.world_targets = {name: [0.0, 0.0, 0.0] for name in self.names}
+        self.previous_actions = {name: [0.0, 0.0] for name in self.names}
         self.completed, self.progress = set(), {}
         self.seq, self.frames, self.future, self.pending = 0, 0, None, None
         self.started_wall, self.start_stamp, self.last_request_stamp = time.monotonic(), None, None
@@ -84,6 +90,8 @@ class PolicyBridge(Node):
             self.publishers_by_car[name].publish(message)
 
     def stop(self):
+        self.world_targets = {name: [0.0, 0.0, 0.0] for name in self.names}
+        self.previous_actions = {name: [0.0, 0.0] for name in self.names}
         self.commands = {name: [0.0, 0.0, 0.0] for name in self.names}
         self.publish(self.commands)
 
@@ -154,6 +162,9 @@ class PolicyBridge(Node):
                 "space_scale": self.manifest["space_scale"], "time_scale": self.manifest["time_scale"],
                 "control_interval_sim_s": self.manifest["control_interval_sim_s"],
                 "commands": self.commands, "states": self.states, "progress_m": self.progress,
+                "elapsed_sim_s": (min(self.stamps.values()) - self.start_stamp
+                                  if self.stamps and self.start_stamp is not None else 0.0),
+                "world_velocity_targets": self.world_targets,
                 "max_abs_coordinate_m": self.max_coordinate, "min_pair_separation_m": self.min_separation,
                 "max_command_speed_mps": self.max_command_speed,
                 "stop_verified": len(self.states) == len(self.names) and all(
@@ -200,6 +211,8 @@ class PolicyBridge(Node):
             if self.progress[name] >= route_length(route) - self.config["traffic"]["exit_margin"] - 0.025:
                 self.completed.add(name)
                 self.commands[name] = [0.0, 0.0, 0.0]
+                self.world_targets[name] = [0.0, 0.0, 0.0]
+                self.previous_actions[name] = [0.0, 0.0]
         if self.future is not None and self.future.done():
             try:
                 result = self.future.result()
@@ -212,12 +225,19 @@ class PolicyBridge(Node):
                 for name, action in result["actions"].items():
                     if len(action) != 2 or not all(math.isfinite(value) for value in action) or abs(action[0]) > 1.0001 or abs(action[1]) > math.radians(35) + 1e-5:
                         raise ValueError("Invalid policy action")
-                    self.commands[name] = (bicycle_twist(*action, self.manifest["space_scale"], self.manifest["time_scale"], self.config["vehicle"], self.args.speed_limit)
-                                           if name in self.controlled - self.completed else [0.0, 0.0, 0.0])
+                    active = name in self.controlled - self.completed
+                    self.world_targets[name] = (native_world_velocity(
+                        *action, self.pending["states"][name], self.manifest["space_scale"],
+                        self.manifest["time_scale"], self.manifest["model_dt"],
+                        self.manifest["dynamics"]["drag"], self.config["vehicle"], self.args.speed_limit)
+                        if active else [0.0, 0.0, 0.0])
+                    self.previous_actions[name] = list(action) if active else [0.0, 0.0]
+                    self.commands[name] = body_twist(self.world_targets[name], self.states[name][2])
                 self.frames += 1
                 self.last_reply_wall = now
                 self.last_response = result
-                self.trace.write(json.dumps({"request": self.pending, "response": result, "commands": self.commands}, allow_nan=False) + "\n")
+                self.trace.write(json.dumps({"request": self.pending, "response": result,
+                                             "commands": self.commands, "world_velocity_targets": self.world_targets}, allow_nan=False) + "\n")
                 self.max_command_speed = max(self.max_command_speed, max(math.hypot(*v[:2]) for v in self.commands.values()))
             except Exception as error:
                 self.fail("Inference failed: " + str(error))
@@ -227,6 +247,10 @@ class PolicyBridge(Node):
         if self.last_reply_wall is not None and now - self.last_reply_wall > max(2.0, interval * 4):
             self.fail("Policy response watchdog expired")
             return
+        # VMAS integrates a constant world velocity for this discrete interval.
+        # Refresh body Twist on heartbeat instead of bending that velocity with yaw.
+        for name in self.names:
+            self.commands[name] = body_twist(self.world_targets[name], self.states[name][2])
         reason = self.guard()
         if reason:
             self.fail(reason)
@@ -240,6 +264,7 @@ class PolicyBridge(Node):
             self.pending = {"protocol": PROTOCOL, "session": self.session, "seq": self.seq, "stamp": stamp,
                             "states": {name: state[:] for name, state in self.states.items()},
                             "previous_commands": {name: command[:] for name, command in self.commands.items()}, "sent_wall": now}
+            self.pending["previous_actions"] = {name: action[:] for name, action in self.previous_actions.items()}
             self.last_request_stamp = stamp
             self.future = self.io_pool.submit(self.exchange, self.pending)
         if self.last_reply_wall is not None:

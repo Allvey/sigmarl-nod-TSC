@@ -18,6 +18,9 @@ MODEL = "checkpoints/nod_error_scale_repeat/seed5080868027432654403/02_control/"
     ("nod", MODEL), ("sigmarl", "checkpoints/sigmarl_original/config_v1_2_0/"),
 ])
 def test_batch_dispatch_keeps_fixed_model_and_all_actor_default(monkeypatch, method, model):
+    # Import plotting dependencies before mocking subprocess.run; Matplotlib
+    # may invoke fc-list on a fresh machine/cache during its first import.
+    import utilities.mappo_cavs
     calls = []
     monkeypatch.setattr("subprocess.run", lambda command, **kw: calls.append((command, kw)))
     monkeypatch.setattr("sys.argv", ["main_testing.py", "--scenarios"] + NEW_SCENARIOS
@@ -137,6 +140,41 @@ def test_sigmarl_visualization_rejects_modified_or_prioritized_metadata():
     for raw in ({"is_using_nod_opinion": False}, {"is_using_prioritized_marl": True}):
         with pytest.raises(ValueError):
             configure_sigmarl_visualization(Parameters(), raw)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("final", [False, True])
+def test_xp_weights_use_isolated_priority_runtime_without_nod_migration(tmp_path, monkeypatch, explicit, final):
+    import utilities.mappo_cavs as training
+    import utilities.testing_xp_marl as testing
+    raw = json.loads((ROOT / "configs/current/config_jetauto_junction_xp_marl.json").read_text())
+    metadata = tmp_path / "reward9.78_data.json"
+    metadata.write_text(json.dumps({"parameters": raw}))
+    (tmp_path / "reward9.78_policy.pth").write_bytes(b"fixture")
+    calls = []
+    monkeypatch.setattr(testing, "launch_worker", lambda args: calls.append(args))
+    monkeypatch.setattr(training, "mappo_cavs", lambda **kw: pytest.fail("XP weights entered the NOD builder"))
+    command = ["main_testing.py", "--model-path", str(tmp_path), "--scenario", "CPM_mixed_jetauto",
+               "--max-steps", "64", "--no-video"]
+    if explicit:
+        command += ["--method", "xp_marl"]
+    if final:
+        command.append("--final-checkpoint")
+    monkeypatch.setattr("sys.argv", command)
+    with pytest.raises(SystemExit) as stopped:
+        runpy.run_path(str(ROOT / "main_testing.py"), run_name="__main__")
+    assert stopped.value.code == 0
+    assert len(calls) == 1
+    options = calls[0]
+    assert options[:3] == ["rollout", "--method", "xp_marl"]
+    assert options[options.index("--metadata") + 1] == str(metadata)
+    assert "--render" in options and "--deterministic" in options and "--realtime" in options
+    assert ("--final-checkpoint" in options) == final
+    assert "--video-output" not in options
+    output = tmp_path / ("visualization/CPM_mixed_jetauto/xp_marl_envseed101_" + ("final" if final else "reward9.78"))
+    setup = json.loads((output / "test_setup.json").read_text())
+    assert setup["environment_backend"] == "xpmarl_1_2_0"
+    assert setup["method"] == "xp_marl"
 
 
 @pytest.mark.parametrize("arguments", [

@@ -171,7 +171,7 @@ def validate(config):
         raise ValueError("Vehicle names must be unique")
     if config["lane_width"] <= vehicle["width"]:
         raise ValueError("Lane width must exceed the vehicle footprint width")
-    if config.get("robot_type") == "jetauto":
+    if config.get("robot_type") in ("jetauto", "vmas_box"):
         if config.get("ros_version") != 2:
             raise ValueError("The JetAuto profile requires the ROS2 launcher")
         lidar = config["lidar"]
@@ -254,6 +254,10 @@ def generate(config, destination):
         source_model, poses = template(destination)
         for car in config["cars"]:
             add_jetauto(world, car, config, source_model, poses)
+    elif config.get("robot_type") == "vmas_box":
+        from jetauto_model import add_vmas_car
+        for car in config["cars"]:
+            add_vmas_car(world, car, config)
     else:
         for car in config["cars"]:
             add_car(world, car, config["vehicle"])
@@ -284,14 +288,18 @@ def generate(config, destination):
     ET.ElementTree(sdf).write(str(path), encoding="utf-8", xml_declaration=True)
     metadata = copy.deepcopy(config)
     if cpm:
+        from policy_contract import json_sha256
         metadata["map"]["geometry_file"] = "cpm_map.json"
+        metadata["map"]["geometry_sha256"] = json_sha256(cpm)
         metadata["map"]["lanelet_count"] = len(cpm["lanelets"])
         metadata["map"]["route_counts"] = {name: len(routes) for name, routes in cpm["routes"].items()}
     metadata.update({"tag_dictionary": "DICT_APRILTAG_36h11", "frame": "map",
                      "camera_optical_pose": {"xyz": [0, 0, camera["height"]], "quaternion_xyzw": [1, 0, 0, 0]},
                      "tag_size_definition": "Black border side in metres; white quiet zone excluded",
                      "tag_bitmap_axes": "right = local +X; top = local +Y",
-                     "vehicle_reference": "Official base_footprint" if config.get("robot_type") == "jetauto" else "Midpoint between axles, projected onto ground; +X forward, +Y left"})
+                     "vehicle_reference": ("Centered rectangular base_footprint; +X forward, +Y left" if config.get("robot_type") == "vmas_box"
+                                           else "Official base_footprint" if config.get("robot_type") == "jetauto"
+                                           else "Midpoint between axles, projected onto ground; +X forward, +Y left")})
     (destination / "arena_metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
     return path
 

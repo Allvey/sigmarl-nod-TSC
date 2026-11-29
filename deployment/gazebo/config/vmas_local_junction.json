@@ -1,0 +1,9 @@
+{
+  "extends": "jetauto_local_junction.json",
+  "robot_type": "vmas_box",
+  "lane_width": 0.675,
+  "map": {"show_policy_references": true},
+  "hardware": {"controller": "VMAS-sized planar box", "lidar": "Simulated 2D ray"},
+  "vehicle": {"length": 0.48, "width": 0.24, "tag_height": 0.16},
+  "traffic": {"enabled": false}
+}

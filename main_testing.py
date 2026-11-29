@@ -25,8 +25,8 @@ from utilities.testing_evaluation import rule_run_name, summarize_rule_run
 from utilities.sota_evaluation import select_best_checkpoint
 from utilities.testing_baseline import configure_sigmarl_visualization, restore_original_actor_distribution
 
-parser = argparse.ArgumentParser(description="Visualize the fixed NOD or SigmaRL model in one or more scenarios.")
-parser.add_argument("--method", choices=("nod", "sigmarl"), default="nod")
+parser = argparse.ArgumentParser(description="Visualize NOD, SigmaRL or isolated original XP-MARL.")
+parser.add_argument("--method", choices=("nod", "sigmarl", "xp_marl"), default="nod")
 parser.add_argument("--model-path", help="Override the selected method's fixed checkpoint directory.")
 parser.add_argument("--env-seed", type=int, default=101,
                     help="Rollout/environment seed; default matches paper evaluation (101).")
@@ -42,8 +42,11 @@ parser.add_argument("--max-steps", type=int, default=1200)
 parser.add_argument("--no-video", action="store_true")
 parser.add_argument("--no-speed-print", action="store_true")
 parser.add_argument("--no-realtime", action="store_true")
+parser.add_argument("--final-checkpoint", action="store_true")
 args = parser.parse_args()
 if args.model_path is None:
+    if args.method == "xp_marl":
+        parser.error("XP-MARL requires --model-path to its trained checkpoint directory")
     args.model_path = ("checkpoints/sigmarl_original/config_v1_2_0/" if args.method == "sigmarl"
                        else "checkpoints/nod_error_scale_repeat/seed5080868027432654403/02_control/")
 if args.max_steps < 2:
@@ -67,6 +70,8 @@ if args.scenarios:
         for flag in ("no_video", "no_speed_print", "no_realtime", "stochastic_actions"):
             if getattr(args, flag):
                 command.append("--" + flag.replace("_", "-"))
+        if args.final_checkpoint:
+            command.append("--final-checkpoint")
         print(f"[Visualization] {scenario}", flush=True)
         subprocess.run(command, check=True)
     raise SystemExit(0)
@@ -89,6 +94,14 @@ try:
     # Load parameters from the saved json file
     with open(path_to_json_file, "r") as file:
         data = json.load(file)
+        from baselines.original_sigmarl.runtime import resolve_backend
+        if resolve_backend("auto", data.get("parameters", data)) == "xpmarl_1_2_0" and args.method == "nod":
+            print("[XP-MARL] Detected original XP-MARL weights; selecting the isolated runtime.", flush=True)
+            args.method = "xp_marl"
+        if args.method == "xp_marl":
+            from utilities.testing_xp_marl import visualize_xp_marl
+            visualize_xp_marl(args, path_to_json_file, checkpoint_prefix)
+            raise SystemExit(0)
         saved_data = SaveData.from_dict(data)
         parameters = saved_data.parameters
         if args.method == "sigmarl":
@@ -104,7 +117,7 @@ try:
         parameters.is_save_eval_results = False
         parameters.is_load_model = True
         parameters.is_continue_train = False
-        parameters.is_load_final_model = False
+        parameters.is_load_final_model = args.final_checkpoint
         parameters.is_load_out_td = False
         parameters.is_add_noise = False
         if args.env_seed is not None:

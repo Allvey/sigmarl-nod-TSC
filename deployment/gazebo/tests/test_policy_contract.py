@@ -7,13 +7,22 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from policy_contract import (PROTOCOL, bicycle_twist, footprint, previous_action,
+from policy_contract import (PROTOCOL, bicycle_twist, body_twist, footprint, previous_action,
                              receive_packet, rectangles_overlap, send_packet)
 
 LIMITS = {"max_speed": 0.4, "max_lateral_speed": 0.3, "max_yaw_rate": 1.2}
 
 
 class PolicyContractTest(unittest.TestCase):
+    def test_heartbeat_body_conversion_preserves_world_velocity(self):
+        target = [0.13, -0.04, 0.08]
+        for heading in (-3.0, -1.7, 0, 0.7, 2.5):
+            vx, vy, wz = body_twist(target, heading)
+            c, s = math.cos(heading), math.sin(heading)
+            self.assertAlmostEqual(c * vx - s * vy, target[0])
+            self.assertAlmostEqual(s * vx + c * vy, target[1])
+            self.assertEqual(wz, target[2])
+
     def test_bicycle_cg_derivative_and_spatial_time_similarity(self):
         for speed in (-1, 0, 0.7, 1):
             for delta in (-0.61, 0, 0.61):
@@ -49,7 +58,7 @@ class PolicyContractTest(unittest.TestCase):
         send_packet(stream, packet)
         stream.seek(0)
         self.assertEqual(receive_packet(stream), packet)
-        for data in (b'{"protocol":0}\n', b'{"protocol":1,"x":NaN}\n', b'{"protocol":1}'):
+        for data in (b'{"protocol":0}\n', b'{"protocol":2,"x":NaN}\n', b'{"protocol":2}'):
             with self.assertRaises((ValueError, ConnectionError)):
                 receive_packet(io.BytesIO(data))
 

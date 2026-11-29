@@ -16,11 +16,14 @@ fi
 if [[ "$action" == policy ]]; then
   exec /usr/bin/python3 "$task_root/ros2/policy_bridge.py" "$@"
 fi
+if [[ "$action" == references ]]; then
+  exec /usr/bin/python3 "$task_root/ros2/show_reference_paths.py" "$@"
+fi
 if [[ "$action" != run && "$action" != gui && "$action" != build ]]; then
   echo "Expected run, gui, build or tools" >&2
   exit 2
 fi
-config="${SIGMARL_ARENA_CONFIG:-$task_root/config/jetauto_local_junction.json}"
+config="${SIGMARL_ARENA_CONFIG:-$task_root/config/vmas_local_junction.json}"
 /usr/bin/python3 "$task_root/generate_world.py" --config "$config" --output "$task_root/generated/ros2"
 cmake -S "$task_root/ros2" -B "$task_root/build/ros2" -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build "$task_root/build/ros2" --parallel 2
