@@ -115,7 +115,7 @@ def isolated_rng(state):
             np.random.set_state(outer_numpy)
 
 
-def value_state(td, observation_key, safe_distance, *, local_sensing_range=None):
+def value_state(td, observation_key, safe_distance, *, local_sensing_range=None, geometry=None):
     """Build current-state-only features and dimensionless physical labels."""
     info = td.get(("agents", "info"))
     pair = info.get("nod_pair_features").detach()
@@ -125,7 +125,10 @@ def value_state(td, observation_key, safe_distance, *, local_sensing_range=None)
         # Existing NOD conflict features use neighbors' reference paths. The
         # no-communication DGPPO branch keeps only observable kinematics.
         pair = pair.clone()
-        pair[..., 9:16] = 0.
+        if geometry is not None and geometry["mode"] == "multi_circle":
+            pair[..., 10:15] = 0.
+        else:
+            pair[..., 9:16] = 0.
         edge = pair[..., 17] > 0.5
     n = pair.shape[-3]
     if bool(((ids < 0) | (ids >= n)).any()):
@@ -139,6 +142,10 @@ def value_state(td, observation_key, safe_distance, *, local_sensing_range=None)
     distance = (torch.cdist(pos, pos) if local_sensing_range is None
                 else dense_pair[..., 6] * local_sensing_range)
     g_pair = ((safe_distance - distance) / safe_distance).clamp_min(-1)
+    if geometry is not None and geometry["mode"] == "multi_circle":
+        from .vehicle_geometry import dense_clearance
+        clearance = dense_clearance(pos, info.get("nod_world_yaw").detach().reshape(pos.shape[:-1]), geometry)
+        g_pair = ((geometry["buffer"] - clearance) / geometry["scale"]).clamp_min(-1)
     margins = info.get("safety_margins").detach()
     # Road and unattributed actual collision remain separate, non-opinion heads.
     g = torch.cat([g_pair, margins[..., 1:3]], dim=-1)
@@ -432,6 +439,17 @@ class SafetyValueManager:
                     attention_rule="same_ppo_A_in_self_amplification_evidence_and_actor_context",
                 )
         self.model = self.target = self.optimizer = None
+        if parameters.reward_profile != "legacy":
+            self.contract["reward_profile"] = parameters.reward_profile
+        from .vehicle_geometry import geometry_contract
+        footprint = geometry_contract(parameters)
+        if footprint is not None:
+            self.contract.update(vehicle_geometry=footprint, heads="pair_clearance,road,collision")
+        if parameters.control_rate_limits:
+            self.contract["actuator"] = dict(acceleration=parameters.control_max_acceleration,
+                deceleration=parameters.control_max_deceleration,
+                steering_rate=parameters.control_max_steering_rate)
+            self.barrier_contract["control_continuity_weight"] = parameters.control_continuity_weight
         self.last_load_info = "disabled" if not self.enabled else "fresh shadow Value"
         if not self.enabled:
             return
@@ -442,8 +460,10 @@ class SafetyValueManager:
         self.generator = torch.Generator(device="cpu").manual_seed(int(parameters.seed or 0) ^ 0x38564F50)
 
     def state(self, td):
+        from .vehicle_geometry import geometry_options
         return value_state(td, self.observation_key, self.parameters.safety_safe_distance,
-                           local_sensing_range=self.parameters.nod_sensing_range if self.dgppo else None)
+                           local_sensing_range=self.parameters.nod_sensing_range if self.dgppo else None,
+                           geometry=geometry_options(self.parameters))
 
     @torch.no_grad()
     def predict(self, td):

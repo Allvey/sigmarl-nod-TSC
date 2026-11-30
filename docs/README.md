@@ -5,6 +5,14 @@ method, reusable repository details, or an earlier experiment.
 
 ## Current method
 
+- [PPO_SIGMARL160_REWARD.md](current/PPO_SIGMARL160_REWARD.md): task-only PPO,
+  NOD/Safety disabled, official 1.6.0 default distance reward, isolated training
+  and visualization commands.
+
+- [FOOTPRINT_CONTROL.md](current/FOOTPRINT_CONTROL.md): shared vehicle-footprint
+  safety/NOD geometry, actuator rate limits, direct PPO continuity regularization,
+  and independent 250+70 from-scratch training for the new candidate.
+
 - [LEARNING_IN_NOD_TECHNICAL_PLAN.md](current/LEARNING_IN_NOD_TECHNICAL_PLAN.md):
   Paper-method specification: supervised future risk-mitigation evidence,
   risk attention A learned during candidate supervision and frozen during

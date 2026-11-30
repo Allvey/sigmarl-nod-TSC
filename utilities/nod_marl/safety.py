@@ -9,22 +9,31 @@ import torch.nn.functional as F
 
 
 def safety_margins(
-    positions, boundary_clearance, collision, safe_distance, boundary_margin
+    positions, boundary_clearance, collision, safe_distance, boundary_margin,
+    *, geometry=None, yaws=None,
 ):
-    """Per-agent dimensionless [center-distance, boundary, collision] margins.
+    """Per-agent dimensionless [vehicle distance, boundary, collision] margins.
 
-    Non-positive means satisfied. Distance is explicitly center-to-center;
+    Non-positive means satisfied. Legacy distance is center-to-center;
+    opt-in geometry measures conservative clearance between vehicle footprints.
     boundary clearance already accounts for the vehicle footprint in VMAS.
     Clipping only the safe side at -1 preserves every positive violation.
     """
     if safe_distance <= 0 or boundary_margin <= 0:
         raise ValueError("Safety distance and boundary margin must be positive")
     n = positions.shape[-2]
-    distance = torch.cdist(positions, positions)
+    footprint = geometry is not None and geometry["mode"] == "multi_circle"
+    if footprint:
+        from .vehicle_geometry import dense_clearance
+        distance = dense_clearance(positions, yaws, geometry)
+    else:
+        distance = torch.cdist(positions, positions)
     distance = distance.masked_fill(
         torch.eye(n, device=positions.device, dtype=torch.bool), torch.inf
     )
-    distance_margin = ((safe_distance - distance.amin(-1)) / safe_distance).clamp_min(
+    buffer = geometry["buffer"] if footprint else safe_distance
+    scale = geometry["scale"] if footprint else safe_distance
+    distance_margin = ((buffer - distance.amin(-1)) / scale).clamp_min(
         -1
     )
     road_margin = ((boundary_margin - boundary_clearance) / boundary_margin).clamp_min(
@@ -128,6 +137,9 @@ class SafetyCriticManager:
             "safe_distance": parameters.safety_safe_distance,
             "boundary_margin": parameters.safety_boundary_margin,
         }
+        from .vehicle_geometry import geometry_contract
+        if geometry_contract(parameters) is not None:
+            self.metadata["vehicle_geometry"] = geometry_contract(parameters)
         devices = (
             list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
         )

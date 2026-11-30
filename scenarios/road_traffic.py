@@ -7,6 +7,7 @@ import os
 import sys
 import time
 import random
+import math
 from termcolor import colored, cprint
 
 # Add project root to system path if you want to run this file directly
@@ -37,6 +38,7 @@ from utilities.collision_counter import CollisionCounter
 from utilities.road_collision import lane_boundary_collision, RoadBoundaryCollision
 from utilities.nod_marl.interaction import build_directed_interactions
 from utilities.nod_marl.safety import safety_margins
+from utilities.nod_marl.vehicle_geometry import geometry_options, predicted_clearance, clearance_risk
 from utilities.nod_marl.deadlock import DeadlockTracker
 
 from utilities.helper_training import Parameters
@@ -133,6 +135,8 @@ class ScenarioRoadTraffic(BaseScenario):
         reward_progress = (
             kwargs.pop("reward_progress", 10) / r_p_normalizer
         )  # Reward for moving along reference paths
+        if getattr(getattr(self, "parameters", None), "reward_profile", "legacy") == "sigmarl160_distance":
+            reward_progress = .1
         reward_vel = (
             kwargs.pop("reward_vel", 5) / r_p_normalizer
         )  # Reward for moving in high velocities.
@@ -1100,6 +1104,10 @@ class ScenarioRoadTraffic(BaseScenario):
                     l_r=AGENTS["l_r"],
                     max_steering_angle=self.max_steering_angle,
                     integration="rk4",  # one of {"euler", "rk4"}
+                    rate_limits=self.parameters.control_rate_limits,
+                    max_acceleration=self.parameters.control_max_acceleration,
+                    max_deceleration=self.parameters.control_max_deceleration,
+                    max_steering_rate=self.parameters.control_max_steering_rate,
                 ),
             )
             world.add_agent(agent)
@@ -1189,6 +1197,7 @@ class ScenarioRoadTraffic(BaseScenario):
                 if not is_reset_single_agent
                 else agent_index.unsqueeze(0)
             ):
+                agents[i_agent].dynamics.reset(env_i)
                 ref_path, path_id = self._reset_init_state(
                     env_i,
                     i_agent,
@@ -1791,6 +1800,23 @@ class ScenarioRoadTraffic(BaseScenario):
         penalty_close_to_agents = (
             torch.sum(mutual_distance_exp_fcn, dim=1) * self.penalties.near_other_agents
         )
+        if (self.parameters.vehicle_risk_geometry == "multi_circle"
+                and self.parameters.reward_profile == "legacy"):
+            # The legacy c2c reward would otherwise continue teaching avoidance
+            # of physically safe adjacent traffic after the safety-label fix.
+            positions = torch.stack([a.state.pos for a in self.world.agents], 1)
+            velocities = torch.stack([a.state.vel for a in self.world.agents], 1)
+            yaws = torch.stack([a.state.rot[:, 0] for a in self.world.agents], 1)
+            geometry = geometry_options(self.parameters)
+            clearance = predicted_clearance(
+                positions - positions[:, agent_index:agent_index+1],
+                velocities - velocities[:, agent_index:agent_index+1],
+                yaws[:, agent_index:agent_index+1], yaws,
+                self.parameters.nod_counterfactual_horizon * self.world.dt, geometry)
+            risk = ((clearance_risk(clearance, geometry) - math.exp(-1))
+                    / (1 - math.exp(-1))).clamp_min(0)
+            risk[:, agent_index] = 0.
+            penalty_close_to_agents = risk.sum(-1) * self.penalties.near_other_agents
         self.rew += penalty_close_to_agents
 
         ##################################################
@@ -1854,6 +1880,20 @@ class ScenarioRoadTraffic(BaseScenario):
             * self.penalties.time
         )
         self.rew += time_reward
+
+        if self.parameters.reward_profile == "sigmarl160_distance":
+            from utilities.task_reward import sigmarl160_distance_reward
+            # Replace the complete task reward, while retaining the common
+            # bookkeeping/reset/path updates below. Legacy shaping above must
+            # not leak into the upstream reward profile.
+            self.rew.copy_(sigmarl160_distance_reward(
+                reward_movement,
+                self.distances.boundaries[:, agent_index],
+                self.distances.agents[:, agent_index, :],
+                is_collide_with_agents.any(-1), is_collide_with_lanelets,
+                self.collisions.with_exit_segments[:, agent_index],
+                ego_index=agent_index, testing=self.parameters.is_testing_mode,
+            ))
 
         # [update] previous positions and short-term reference paths
         self._update_state_after_rewarding(agent_index)
@@ -2951,6 +2991,7 @@ class ScenarioRoadTraffic(BaseScenario):
                 ),
                 max_speed=float(self.max_speed),
                 observation_mode=self.parameters.nod_observation_mode,
+                geometry=geometry_options(self.parameters),
             )
             nod_neighbor_indices = nod_interaction["neighbor_indices"]
             nod_neighbor_generation = torch.gather(
@@ -3024,6 +3065,7 @@ class ScenarioRoadTraffic(BaseScenario):
                 self.collisions.with_agents.any(-1) | self.collisions.with_lanelets,
                 self.parameters.safety_safe_distance,
                 self.parameters.safety_boundary_margin,
+                geometry=geometry_options(self.parameters), yaws=nod_yaws.squeeze(-1),
             )
             safety_fields["safety_margins"] = margins[:, agent_index]
 
@@ -3097,10 +3139,20 @@ class ScenarioRoadTraffic(BaseScenario):
             "nod_overlap_risk": nod_interaction["overlap_risk"],
             "nod_world_pos": agent.state.pos,
             "nod_world_vel": agent.state.vel,
+            "nod_world_yaw": agent.state.rot[:, 0],
             **safety_fields,
             **deadlock_fields,
             **nod_actor_placeholders,
         }
+        if self.parameters.control_rate_limits:
+            control_state = agent.dynamics.control_state()
+            # Ignore discontinuities introduced by respawns, and do not damp
+            # emergency avoidance or recovery from a road-boundary violation.
+            ttc = nod_interaction["ttc"]
+            emergency = (ttc < self.parameters.control_emergency_ttc).any(-1)
+            road_safe = self.distances.boundaries[:, agent_index] > self.parameters.safety_boundary_margin
+            info.update(control_state=control_state,
+                        control_continuity_valid=agent.dynamics._has_control & ~emergency & road_safe)
 
         if hasattr(self, "safety_start_buffer"):
             info["safety_reset_state"] = torch.cat([

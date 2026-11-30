@@ -756,6 +756,17 @@ class Parameters:
         is_add_noise: bool = True,  # Whether to add noise to observations
         is_observe_ref_path_other_agents: bool = False,  # Whether to observe the reference paths of other agents
         is_use_mtv_distance: bool = True,  # Whether to use MTV-based (Minimum Translation Vector) distance or c2c-based (center-to-center) distance.
+        reward_profile: str = "legacy",  # opt-in upstream 1.6.0 default distance reward
+        vehicle_risk_geometry: str = "center",  # opt-in shared footprint semantics
+        vehicle_circle_count: int = 3,
+        vehicle_clearance_buffer: float = 0.02,
+        vehicle_risk_scale: float = 0.1,
+        control_rate_limits: bool = False,
+        control_max_acceleration: float = 5.0,
+        control_max_deceleration: float = 5.0,
+        control_max_steering_rate: float = math.pi / 2,
+        control_continuity_weight: float = 0.0,
+        control_emergency_ttc: float = 0.5,
         # NOD opinion model and Stage-4 opinion-conditioned actor
         is_using_nod_opinion: bool = True,
         is_using_nod_actor: bool = True,
@@ -940,6 +951,37 @@ class Parameters:
         safety_finetune_target_kl: float = 0.01,
         dgppo_task_mode: str = "gated",  # additive retains task advantages on unsafe samples
     ):
+        if reward_profile not in {"legacy", "sigmarl160_distance"}:
+            raise ValueError("Unknown task reward profile")
+        if reward_profile == "sigmarl160_distance" and is_use_mtv_distance:
+            raise ValueError("sigmarl160_distance profile requires c2c distances")
+        self.reward_profile = reward_profile
+        if vehicle_risk_geometry not in {"center", "multi_circle"}:
+            raise ValueError("Invalid vehicle risk geometry")
+        if type(vehicle_circle_count) is not int or vehicle_circle_count < 1:
+            raise ValueError("vehicle_circle_count must be a positive integer")
+        if (not all(math.isfinite(v) and v > 0 for v in (
+                vehicle_risk_scale, control_max_acceleration, control_max_deceleration,
+                control_max_steering_rate, control_emergency_ttc))
+                or not all(math.isfinite(v) and v >= 0 for v in (
+                    vehicle_clearance_buffer, control_continuity_weight))):
+            raise ValueError("Invalid footprint or control-continuity parameters")
+        if vehicle_risk_geometry == "multi_circle" and (
+                nod_observation_mode != "local_kinematics"
+                or nod_label_mode not in {"responsibility", "future_mitigation"}):
+            raise ValueError("Footprint NOD requires local responsibility/future-mitigation mode")
+        if control_continuity_weight and not control_rate_limits:
+            raise ValueError("Control continuity requires the observed actuator state")
+        self.vehicle_risk_geometry = vehicle_risk_geometry
+        self.vehicle_circle_count = vehicle_circle_count
+        self.vehicle_clearance_buffer = vehicle_clearance_buffer
+        self.vehicle_risk_scale = vehicle_risk_scale
+        self.control_rate_limits = control_rate_limits
+        self.control_max_acceleration = control_max_acceleration
+        self.control_max_deceleration = control_max_deceleration
+        self.control_max_steering_rate = control_max_steering_rate
+        self.control_continuity_weight = control_continuity_weight
+        self.control_emergency_ttc = control_emergency_ttc
         if nod_observation_mode not in {"legacy_paths", "local_kinematics"}:
             raise ValueError("Invalid NOD observation mode")
         if nod_observation_mode == "local_kinematics" and is_observe_ref_path_other_agents:

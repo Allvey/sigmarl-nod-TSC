@@ -22,6 +22,10 @@ class KinematicBicycle(Dynamics):
         l_r: float,
         max_steering_angle: float,
         integration: str = "rk4",  # one of "euler", "rk4"
+        rate_limits: bool = False,
+        max_acceleration: float = 5.,
+        max_deceleration: float = 5.,
+        max_steering_rate: float = torch.pi / 2,
     ):
         super().__init__()
 
@@ -37,6 +41,45 @@ class KinematicBicycle(Dynamics):
         self.dt = world.dt
         self.integration = integration
         self.world = world
+        self.rate_limits = rate_limits
+        self.max_acceleration = max_acceleration
+        self.max_deceleration = max_deceleration
+        self.max_steering_rate = max_steering_rate
+        self._steering = None
+        self._has_control = None
+
+    def _init_control_state(self):
+        if self._steering is None:
+            self._steering = torch.zeros_like(self.agent.state.rot[:, 0])
+            self._has_control = torch.zeros_like(self._steering, dtype=torch.bool)
+
+    def reset(self, index=None):
+        if self._steering is not None:
+            selection = slice(None) if index is None else index
+            self._steering[selection] = 0.
+            self._has_control[selection] = False
+
+    def zero_grad(self):
+        if self._steering is not None:
+            self._steering = self._steering.detach()
+
+    def control_state(self):
+        """Observed executed speed/steering, rather than the requested command."""
+        self._init_control_state()
+        direction = torch.stack((self.agent.state.rot[:, 0].cos(),
+                                 self.agent.state.rot[:, 0].sin()), -1)
+        sign = torch.where((self.agent.state.vel * direction).sum(-1) >= 0, 1., -1.)
+        return torch.stack((sign * self.agent.state.vel.norm(dim=-1), self._steering), -1)
+
+    def limit_control(self, speed, steering):
+        current = self.control_state()
+        speed = current[:, 0] + (speed - current[:, 0]).clamp(
+            -self.max_deceleration * self.dt, self.max_acceleration * self.dt)
+        steering = current[:, 1] + (steering - current[:, 1]).clamp(
+            -self.max_steering_rate * self.dt, self.max_steering_rate * self.dt)
+        self._steering = steering.detach().clone()
+        self._has_control.fill_(True)
+        return speed, steering
 
     def f(self, state, steering_command, v_command):
         theta = state[:, 2]  # Yaw angle
@@ -82,6 +125,8 @@ class KinematicBicycle(Dynamics):
         steering_command = torch.clamp(
             steering_command, -self.max_steering_angle, self.max_steering_angle
         )
+        if self.rate_limits:
+            v_command, steering_command = self.limit_control(v_command, steering_command)
 
         # Current state of the agent
         state = torch.cat((self.agent.state.pos, self.agent.state.rot), dim=1)

@@ -31,11 +31,12 @@ NEIGHBOR_SPEED = 19
 NOD_PAIR_FEATURE_DIM = 20
 
 
-def nod_observation_inputs(features: Tensor, edge_mask: Tensor, mode: str):
+def nod_observation_inputs(features: Tensor, edge_mask: Tensor, mode: str, *, footprint=False):
     """One input contract for online inference and ordered NOD training.
 
     Local mode uses every visible neighbor, never a route-derived edge mask.
-    The seven path channels stay as zero padding to preserve network shapes.
+    Private path channels stay as zero padding to preserve network shapes;
+    footprint mode retains its locally computed conflict and overlap channels.
     Invisible slots carry neither private state nor path information.
     """
     if mode == "legacy_paths":
@@ -44,7 +45,11 @@ def nod_observation_inputs(features: Tensor, edge_mask: Tensor, mode: str):
         raise ValueError("Invalid NOD observation mode")
     visible = features[..., VISIBLE] > 0.5
     features = features.clone()
-    features[..., CONFLICT_VALID:OVERLAP_RISK + 1] = 0.
+    if footprint:
+        # Conflict/overlap now come from observable footprints, not private routes.
+        features[..., EGO_CONFLICT_DISTANCE:OVERLAP_RISK] = 0.
+    else:
+        features[..., CONFLICT_VALID:OVERLAP_RISK + 1] = 0.
     return torch.where(visible.unsqueeze(-1), features, 0.), visible
 
 
@@ -210,6 +215,7 @@ def build_directed_interactions(
     max_speed: float,
     eps: float = 1e-6,
     observation_mode: str = "legacy_paths",
+    geometry=None,
 ) -> Dict[str, Tensor]:
     """Build stable directed candidates and a dynamic interaction mask.
 
@@ -320,6 +326,17 @@ def build_directed_interactions(
         torch.clamp(closing_speed / speed_scale, min=0.0, max=1.0)
         * (1.0 - ttc / time_scale)
     )
+    footprint = geometry is not None and geometry["mode"] == "multi_circle"
+    if footprint:
+        from .vehicle_geometry import predicted_clearance, collision_ttc, clearance_risk
+        clearance = predicted_clearance(rel_pos_world, rel_vel_world, ego_yaw,
+                                        neighbor_yaw, float(ttc_limit), geometry)
+        conflict_valid = clearance < geometry["buffer"]
+        ttc = collision_ttc(rel_pos_world, rel_vel_world, ego_yaw, neighbor_yaw,
+                            float(ttc_limit), geometry).clamp(max=float(ttc_limit))
+        overlap_risk = torch.where(conflict_valid, clearance_risk(clearance, geometry), 0.)
+        approach_confidence = (torch.clamp(closing_speed / speed_scale, 0., 1.)
+                               * (1 - ttc / time_scale) * conflict_valid)
     delta_yaw = neighbor_yaw - ego_yaw
 
     features = torch.stack(
@@ -348,7 +365,8 @@ def build_directed_interactions(
         dim=-1,
     )
     assert features.shape[-1] == NOD_PAIR_FEATURE_DIM
-    features, edge_mask = nod_observation_inputs(features, edge_mask, observation_mode)
+    features, edge_mask = nod_observation_inputs(features, edge_mask, observation_mode,
+                                                footprint=footprint)
 
     return {
         "features": features,

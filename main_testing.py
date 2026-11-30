@@ -25,8 +25,8 @@ from utilities.testing_evaluation import rule_run_name, summarize_rule_run
 from utilities.sota_evaluation import select_best_checkpoint
 from utilities.testing_baseline import configure_sigmarl_visualization, restore_original_actor_distribution
 
-parser = argparse.ArgumentParser(description="Visualize the fixed NOD or SigmaRL model in one or more scenarios.")
-parser.add_argument("--method", choices=("nod", "sigmarl"), default="nod")
+parser = argparse.ArgumentParser(description="Visualize NOD, task-only PPO or SigmaRL in one or more scenarios.")
+parser.add_argument("--method", choices=("nod", "ppo", "sigmarl"), default="nod")
 parser.add_argument("--model-path", help="Override the selected method's fixed checkpoint directory.")
 parser.add_argument("--env-seed", type=int, default=101,
                     help="Rollout/environment seed; default matches paper evaluation (101).")
@@ -44,8 +44,11 @@ parser.add_argument("--no-speed-print", action="store_true")
 parser.add_argument("--no-realtime", action="store_true")
 args = parser.parse_args()
 if args.model_path is None:
-    args.model_path = ("checkpoints/sigmarl_original/config_v1_2_0/" if args.method == "sigmarl"
-                       else "checkpoints/nod_error_scale_repeat/seed5080868027432654403/02_control/")
+    args.model_path = {
+        "sigmarl": "checkpoints/sigmarl_original/config_v1_2_0/",
+        "nod": "checkpoints/nod_error_scale_repeat/seed5080868027432654403/02_control/",
+        "ppo": "checkpoints/ppo_sigmarl160_distance/seed5080868027432654403/",
+    }[args.method]
 if args.max_steps < 2:
     parser.error("--max-steps must be at least 2")
 if args.env_seed is not None and args.env_seed < 0:
@@ -91,6 +94,12 @@ try:
         data = json.load(file)
         saved_data = SaveData.from_dict(data)
         parameters = saved_data.parameters
+        if args.method == "ppo" and (parameters.is_using_nod_opinion
+                or parameters.is_using_nod_actor or parameters.is_using_safety_value_shadow
+                or parameters.is_using_safety_constraint or parameters.is_using_safety_critic
+                or parameters.is_using_deadlock_critic or parameters.is_using_prioritized_marl
+                or parameters.safety_control_mode != "legacy_q"):
+            parser.error("--method ppo expects a task-only checkpoint")
         if args.method == "sigmarl":
             configure_sigmarl_visualization(parameters, data.get("parameters", data))
         # Moved checkpoint folders must not load models from the old JSON path.

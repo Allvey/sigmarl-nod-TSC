@@ -70,6 +70,9 @@ class NODOpinionManager:
         pair_feature_dim: int = NOD_PAIR_FEATURE_DIM,
     ):
         self.parameters = parameters
+        from .vehicle_geometry import geometry_options, geometry_contract
+        self.geometry = geometry_options(parameters)
+        self.geometry_contract = geometry_contract(parameters)
         self.observation_mode = getattr(parameters, "nod_observation_mode", "legacy_paths")
         self.label_mode = getattr(parameters, "nod_label_mode", "instantaneous")
         self.predict_future_mitigation = self.label_mode == "future_mitigation"
@@ -167,6 +170,7 @@ class NODOpinionManager:
                 evidence_mode=self.evidence_mode,
                 evidence_target=self.evidence_target,
                 variance_supervision=self.variance_supervision,
+                footprint_geometry=self.geometry_contract is not None,
             ).to(parameters.device)
         finally:
             torch.random.set_rng_state(cpu_rng_state)
@@ -255,7 +259,8 @@ class NODOpinionManager:
             return None
 
         pair_features, edge_mask = nod_observation_inputs(
-            pair_features.detach(), edge_mask.detach(), self.observation_mode)
+            pair_features.detach(), edge_mask.detach(), self.observation_mode,
+            footprint=self.geometry_contract is not None)
         neighbor_indices = neighbor_indices.detach().long()
         ego_generations = ego_generations.detach().long()
         if ego_generations.ndim == 3 and ego_generations.shape[-1] == 1:
@@ -296,6 +301,10 @@ class NODOpinionManager:
                 ),
                 neighbor_generations=neighbor_generations.unsqueeze(1),
                 initial_state=self.responsibility_state,
+                geometry=self.geometry,
+                yaws=(self._get_rollout_tensor(tensordict, "nod_world_yaw").detach()
+                      .reshape(positions.shape[:-1]).unsqueeze(1)
+                      if self.geometry_contract is not None else None),
             )
             self.responsibility_state = _detach_state(responsibility_state)
             opinion_mask = responsibility["active"]
@@ -467,7 +476,8 @@ class NODOpinionManager:
             return self.last_metrics
 
         pair_features, edge_mask = nod_observation_inputs(
-            pair_features.detach(), edge_mask.detach(), self.observation_mode)
+            pair_features.detach(), edge_mask.detach(), self.observation_mode,
+            footprint=self.geometry_contract is not None)
         neighbor_indices = neighbor_indices.detach().long()
         ego_generations = ego_generations.detach().long()
         if ego_generations.ndim == 4 and ego_generations.shape[-1] == 1:
@@ -489,6 +499,9 @@ class NODOpinionManager:
             label_margin=float(getattr(self.parameters, "nod_label_margin", 0.02)),
             mode=self.label_mode,
             reference_seconds=float(getattr(self.parameters, "nod_reference_seconds", 2.0)),
+            geometry=self.geometry,
+            yaws=(self._get_rollout_tensor(tensordict, "nod_world_yaw").detach().reshape(positions.shape[:-1])
+                  if self.geometry_contract is not None else None),
         )
         opinion_mask = (
             labels.get("reference_active")
@@ -838,7 +851,7 @@ class NODOpinionManager:
         return metrics
 
     def checkpoint_state(self) -> Dict:
-        return {
+        state = {
             "version": self.checkpoint_version,
             "observation_mode": self.observation_mode,
             "pair_feature_dim": self.model.pair_feature_dim,
@@ -862,8 +875,16 @@ class NODOpinionManager:
             "optimizer": self.optimizer.state_dict(),
             "sequence_generator_state": self._sequence_generator.get_state(),
         }
+        if self.geometry_contract is not None:
+            state["vehicle_geometry"] = self.geometry_contract
+        return state
 
     def load_checkpoint(self, checkpoint: Dict, load_optimizer: bool = False) -> bool:
+        if (isinstance(checkpoint, dict)
+                and checkpoint.get("vehicle_geometry") != self.geometry_contract):
+            self.last_load_info = "incompatible NOD vehicle geometry; retrain NOD"
+            self.reset_online_state()
+            return False
         mode = checkpoint.get("observation_mode", "legacy_paths") if isinstance(checkpoint, dict) else "legacy_paths"
         if mode != self.observation_mode:
             self.last_load_info = "incompatible NOD observation mode"
@@ -948,6 +969,7 @@ class NODOpinionManager:
 
     def initialize_error_variance_from_behavior(self, checkpoint: Dict) -> None:
         """Keep the old history/attention, restart the independent scale output."""
+        self._require_initialization_geometry(checkpoint)
         if self.variance_supervision != "evidence_error":
             raise ValueError("Evidence-error variance supervision is disabled")
         if (checkpoint.get("version") != 3
@@ -975,6 +997,7 @@ class NODOpinionManager:
 
     def initialize_ablation_from_behavior(self, checkpoint: Dict) -> None:
         """Warm-start a fixed-variance learner from a frozen responsibility NOD."""
+        self._require_initialization_geometry(checkpoint)
         if self.variance_mode != "fixed" or self.label_mode != "responsibility":
             raise ValueError("Expected a fixed-variance responsibility learner")
         if (checkpoint.get("version") != 3
@@ -999,6 +1022,7 @@ class NODOpinionManager:
 
     def initialize_future_from_behavior(self, checkpoint: Dict) -> None:
         """Reuse a frozen responsibility filter while training a new future head."""
+        self._require_initialization_geometry(checkpoint)
         if not self.predict_future_mitigation or self.predict_future_quantile:
             raise ValueError("Future initialization requires future_mitigation mode")
         if checkpoint.get("version") != 3 or checkpoint.get("label_mode") != "responsibility":
@@ -1020,6 +1044,7 @@ class NODOpinionManager:
 
     def initialize_quantile_from_future(self, checkpoint: Dict) -> None:
         """Start stage 2 from a stage-1 predictor; train only the new head."""
+        self._require_initialization_geometry(checkpoint)
         if not self.predict_future_quantile:
             raise ValueError("Future quantile head is disabled")
         if (checkpoint.get("version") != 4
@@ -1042,3 +1067,7 @@ class NODOpinionManager:
             parameter.requires_grad_(name.startswith("future_quantile_head."))
         self.reset_online_state()
         self.last_load_info = "initialized frozen future predictor with trainable quantile head"
+
+    def _require_initialization_geometry(self, checkpoint: Dict) -> None:
+        if checkpoint.get("vehicle_geometry") != self.geometry_contract:
+            raise ValueError("Incompatible NOD vehicle geometry; retrain NOD")

@@ -1073,6 +1073,7 @@ def mappo_cavs(parameters: Parameters):
             # replay_buffer.update_tensordict_priority() # Not necessary, as priorities were updated automatically when calling `replay_buffer.extend()`
 
             last_loss_value = None
+            continuity_losses = []
             gate_before = [p.detach().clone() for p in gate_parameters]
             message_before = [p.detach().clone() for p in message_parameters] if gate_parameters else []
             body_before = [p.detach().clone() for p in actor_body_parameters] if gate_parameters else []
@@ -1106,6 +1107,15 @@ def mappo_cavs(parameters: Parameters):
                     )
 
                     combined_loss = loss_value
+                    if parameters.control_continuity_weight > 0:
+                        from utilities.control_continuity import control_continuity_loss
+                        continuity_td = mini_batch_data.detach().clone()
+                        requested_control = loss_module.actor.get_dist(
+                            continuity_td, params=loss_module.actor_params).mode
+                        continuity_loss = control_continuity_loss(
+                            requested_control, continuity_td, parameters)
+                        combined_loss = combined_loss + continuity_loss
+                        continuity_losses.append(float(continuity_loss.detach()))
                     if safety_manager.constraint_ready:
                         # Preserve rollout actions/log-probs and reuse cached NOD context.
                         # Use the same functional Actor parameters as ClipPPOLoss.
@@ -1364,6 +1374,11 @@ def mappo_cavs(parameters: Parameters):
                 safety_value_metrics["sampling_seconds"] = shadow_seconds
             safety_value_metrics.update(barrier_metrics)
             safety_value_metrics['actor_updates'] = float(barrier_actor_updates)
+            if parameters.control_rate_limits:
+                safety_value_metrics['control_continuity_loss'] = (
+                    float(np.mean(continuity_losses)) if continuity_losses else 0.)
+                safety_value_metrics['control_continuity_valid_ratio'] = float(
+                    tensordict_data.get(('agents', 'info', 'control_continuity_valid')).float().mean())
             safety_value_metrics['shadow_only'] = float(not barrier_metrics['barrier_enabled'])
             safety_value_metrics_list.append(safety_value_metrics)
 

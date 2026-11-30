@@ -266,6 +266,12 @@ class NODActorInputModule(TensorDictModuleBase):
         return ready is not None and bool(ready.bool().all())
 
     def _previous_action(self, tensordict, observation: Tensor) -> Tensor:
+        if getattr(self.nod_manager.parameters, "control_rate_limits", False):
+            from utilities.constants import AGENTS
+            applied = tensordict.get(("agents", "info", "control_state"))
+            normalizer = applied.new_tensor([AGENTS["max_speed"],
+                AGENTS["max_steering"] * torch.pi / 180])
+            return (applied / normalizer).detach().to(observation.dtype)
         velocity = tensordict.get(("agents", "info", "act_vel"), default=None)
         steering = tensordict.get(("agents", "info", "act_steer"), default=None)
         if velocity is None or steering is None:

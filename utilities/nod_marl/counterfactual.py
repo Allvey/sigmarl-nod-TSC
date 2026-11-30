@@ -26,11 +26,19 @@ def _closest_approach_risk(
     *,
     lookahead: float,
     safe_distance: float,
+    geometry=None,
+    ego_yaw=None,
+    neighbor_yaw=None,
 ) -> tuple[Tensor, Tensor]:
     """Return constant-velocity proximity risk and whether agents approach."""
 
     speed_squared = relative_velocity.square().sum(dim=-1)
     closing = -(relative_position * relative_velocity).sum(dim=-1)
+    if geometry is not None and geometry["mode"] == "multi_circle":
+        from .vehicle_geometry import predicted_clearance, clearance_risk
+        clearance = predicted_clearance(relative_position, relative_velocity,
+                                        ego_yaw, neighbor_yaw, lookahead, geometry)
+        return clearance_risk(clearance, geometry), closing > 1e-6
     closest_time = (closing / speed_squared.clamp_min(1e-8)).clamp(
         0.0, float(lookahead)
     )
@@ -54,6 +62,8 @@ def build_responsibility_evidence(
     max_age: float,
     neighbor_generations: Optional[Tensor] = None,
     initial_state: Optional[Dict[str, Tensor]] = None,
+    geometry=None,
+    yaws=None,
 ) -> tuple[Dict[str, Tensor], Dict[str, Tensor]]:
     """Build causal evidence from the neighbor's share of required avoidance.
 
@@ -81,6 +91,14 @@ def build_responsibility_evidence(
     pair_shape = (batch, n_agents, k_neighbors)
     vector_shape = (*pair_shape, 2)
     device = positions.device
+    footprint = geometry is not None and geometry["mode"] == "multi_circle"
+    if footprint and (yaws is None or yaws.shape != positions.shape[:-1]):
+        raise ValueError("Footprint evidence requires observed yaws [B,T,N]")
+    anchor_ego_yaw = positions.new_zeros(pair_shape)
+    anchor_neighbor_yaw = positions.new_zeros(pair_shape)
+    if footprint and initial_state is not None:
+        anchor_ego_yaw = initial_state["anchor_ego_yaw"]
+        anchor_neighbor_yaw = initial_state["anchor_neighbor_yaw"]
 
     if initial_state is None:
         held = torch.zeros(pair_shape, dtype=torch.bool, device=device)
@@ -109,6 +127,8 @@ def build_responsibility_evidence(
     age_out = torch.zeros_like(evidence_out)
     anchor_ego_out = positions.new_zeros(batch, time_steps, n_agents, k_neighbors, 2)
     anchor_neighbor_out = torch.zeros_like(anchor_ego_out)
+    anchor_ego_yaw_out = torch.zeros_like(evidence_out)
+    anchor_neighbor_yaw_out = torch.zeros_like(evidence_out)
     safe_risk = math.exp(-1.0)
 
     for time_index in range(time_steps):
@@ -135,12 +155,16 @@ def build_responsibility_evidence(
         neighbor_position = _gather_agent(positions[:, time_index], ids)
         neighbor_velocity = _gather_agent(velocities[:, time_index], ids)
         relative_position = neighbor_position - ego_position
+        ego_yaw = yaws[:, time_index].unsqueeze(-1) if footprint else None
+        neighbor_yaw = (_gather_agent(yaws[:, time_index].unsqueeze(-1), ids).squeeze(-1)
+                        if footprint else None)
 
         current_risk, current_approaching = _closest_approach_risk(
             relative_position,
             neighbor_velocity - ego_velocity,
             lookahead=lookahead,
             safe_distance=safe_distance,
+            geometry=geometry, ego_yaw=ego_yaw, neighbor_yaw=neighbor_yaw,
         )
         current_conflict = current_approaching & (current_risk > safe_risk)
         anchored_risk, anchored_approaching = _closest_approach_risk(
@@ -148,6 +172,7 @@ def build_responsibility_evidence(
             anchor_neighbor - anchor_ego,
             lookahead=lookahead,
             safe_distance=safe_distance,
+            geometry=geometry, ego_yaw=anchor_ego_yaw, neighbor_yaw=anchor_neighbor_yaw,
         )
         anchored_conflict = anchored_approaching & (anchored_risk > safe_risk)
 
@@ -162,18 +187,23 @@ def build_responsibility_evidence(
         )
         age = torch.where(start, torch.zeros_like(age), age)
         held = held | start
+        if footprint:
+            anchor_ego_yaw = torch.where(start, ego_yaw, anchor_ego_yaw)
+            anchor_neighbor_yaw = torch.where(start, neighbor_yaw, anchor_neighbor_yaw)
 
         baseline_risk, _ = _closest_approach_risk(
             relative_position,
             anchor_neighbor - anchor_ego,
             lookahead=lookahead,
             safe_distance=safe_distance,
+            geometry=geometry, ego_yaw=anchor_ego_yaw, neighbor_yaw=anchor_neighbor_yaw,
         )
         neighbor_observed_risk, _ = _closest_approach_risk(
             relative_position,
             neighbor_velocity - anchor_ego,
             lookahead=lookahead,
             safe_distance=safe_distance,
+            geometry=geometry, ego_yaw=anchor_ego_yaw, neighbor_yaw=neighbor_yaw,
         )
         required_reduction = (baseline_risk - safe_risk).clamp_min(1e-6)
         responsibility = (
@@ -191,6 +221,8 @@ def build_responsibility_evidence(
         age_out[:, time_index] = torch.where(held, age, torch.zeros_like(age))
         anchor_ego_out[:, time_index] = anchor_ego
         anchor_neighbor_out[:, time_index] = anchor_neighbor
+        anchor_ego_yaw_out[:, time_index] = anchor_ego_yaw
+        anchor_neighbor_yaw_out[:, time_index] = anchor_neighbor_yaw
 
         previous_ids = ids
         previous_ego_generation = ego_generation
@@ -216,6 +248,10 @@ def build_responsibility_evidence(
         "anchor_ego_velocity": anchor_ego_out,
         "anchor_neighbor_velocity": anchor_neighbor_out,
     }
+    if footprint:
+        state.update(anchor_ego_yaw=anchor_ego_yaw, anchor_neighbor_yaw=anchor_neighbor_yaw)
+        outputs.update(anchor_ego_yaw=anchor_ego_yaw_out,
+                       anchor_neighbor_yaw=anchor_neighbor_yaw_out)
     return outputs, state
 
 
@@ -298,6 +334,8 @@ def build_counterfactual_labels(
     label_margin: float,
     mode: str = "instantaneous",
     reference_seconds: float = 2.0,
+    geometry=None,
+    yaws=None,
 ) -> Dict[str, Tensor]:
     """Compare actual neighbor motion with a constant-velocity counterfactual.
 
@@ -320,6 +358,9 @@ def build_counterfactual_labels(
     if mode not in {"instantaneous", "interaction", "responsibility", "future_mitigation"}:
         raise ValueError("Unknown NOD label mode")
     mitigation_mode = mode in {"responsibility", "future_mitigation"}
+    footprint = geometry is not None and geometry["mode"] == "multi_circle"
+    if footprint and (not mitigation_mode or yaws is None or yaws.shape != positions.shape[:-1]):
+        raise ValueError("Footprint labels require responsibility mode and observed yaws")
     if (not math.isfinite(reference_seconds) or reference_seconds <= 0
             or not math.isfinite(dt) or dt <= 0):
         raise ValueError("NOD reference duration and dt must be positive and finite")
@@ -351,6 +392,7 @@ def build_counterfactual_labels(
             lookahead=horizon * dt,
             safe_distance=safe_distance,
             max_age=reference_seconds,
+            geometry=geometry, yaws=yaws,
         )
         active = responsibility_data["active"]
         reference_age = responsibility_data["age"]
@@ -395,10 +437,21 @@ def build_counterfactual_labels(
             distance_counterfactual = torch.linalg.vector_norm(
                 ego_future - neighbor_counterfactual, dim=-1
             )
-            actual_risks.append(torch.exp(-distance_actual / safe_distance))
-            counterfactual_risks.append(
-                torch.exp(-distance_counterfactual / safe_distance)
-            )
+            if footprint:
+                from .vehicle_geometry import pair_clearance, clearance_risk
+                ego_yaw = responsibility_data["anchor_ego_yaw"][:, t]
+                neighbor_actual_yaw = _gather_agent(
+                    yaws[:, t + step].unsqueeze(-1), indices_t).squeeze(-1)
+                neighbor_reference_yaw = responsibility_data["anchor_neighbor_yaw"][:, t]
+                actual_risks.append(clearance_risk(pair_clearance(
+                    neighbor_future - ego_future, ego_yaw, neighbor_actual_yaw, geometry), geometry))
+                counterfactual_risks.append(clearance_risk(pair_clearance(
+                    neighbor_counterfactual - ego_future, ego_yaw, neighbor_reference_yaw, geometry), geometry))
+            else:
+                actual_risks.append(torch.exp(-distance_actual / safe_distance))
+                counterfactual_risks.append(
+                    torch.exp(-distance_counterfactual / safe_distance)
+                )
 
             future_generation = generations[:, t + step]
             ego_same = future_generation.unsqueeze(-1) == ego_generation_t

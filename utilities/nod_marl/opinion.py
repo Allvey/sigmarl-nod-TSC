@@ -314,8 +314,10 @@ class NODOpinionModel(nn.Module):
         evidence_mode: str = "geometric",
         evidence_target: str = "geometric",
         variance_supervision: str = "posterior",
+        footprint_geometry: bool = False,
     ):
         super().__init__()
+        self.footprint_geometry = footprint_geometry
         self.pair_feature_dim = int(pair_feature_dim)
         self.history_mode = str(history_mode).lower()
         if self.history_mode not in {"gru", "none"}:
@@ -427,8 +429,7 @@ class NODOpinionModel(nn.Module):
 
         return self.max_risk_weight * torch.sigmoid(self.raw_risk_weights)
 
-    @staticmethod
-    def risk_components(pair_features: Tensor) -> Tensor:
+    def risk_components(self, pair_features: Tensor) -> Tensor:
         conflict = pair_features[..., CONFLICT_VALID].clamp(0.0, 1.0)
         inverse_ttc = 1.0 - pair_features[..., TTC].clamp(0.0, 1.0)
         proximity = 1.0 - pair_features[..., DISTANCE].clamp(0.0, 1.0)
@@ -437,7 +438,7 @@ class NODOpinionModel(nn.Module):
         eta_urgency = conflict * (
             1.0 - pair_features[..., ETA_GAP].abs().clamp(0.0, 1.0)
         )
-        return torch.stack(
+        components = torch.stack(
             [
                 proximity,
                 approaching,
@@ -448,6 +449,9 @@ class NODOpinionModel(nn.Module):
             ],
             dim=-1,
         )
+        # A safe adjacent pass must not receive urgency from radial closing or
+        # center proximity. Physical observations still remain available.
+        return components * conflict.unsqueeze(-1) if self.footprint_geometry else components
 
     def risk_score(self, pair_features: Tensor) -> Tensor:
         return (self.risk_components(pair_features) * self.risk_weights).sum(dim=-1)

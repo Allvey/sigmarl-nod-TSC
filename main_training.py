@@ -5,8 +5,8 @@ import sys
 config_file = "configs/current/config_dgppo_nod_gain1_control_finetune.json"
 parser = argparse.ArgumentParser(description="Train with a selected method configuration.")
 parser.add_argument("--config", help="Training configuration JSON file")
-parser.add_argument("--method", choices=("nod", "sigmarl", "xp_marl"), default="nod",
-                    help="SigmaRL/XP-MARL run the isolated official 1.2.0 implementation")
+parser.add_argument("--method", choices=("nod", "ppo", "sigmarl", "xp_marl"), default="nod",
+                    help="ppo uses the local task-only trainer; SigmaRL/XP-MARL use isolated official 1.2.0")
 args = parser.parse_args()
 original_profiles = {
     Path("configs/baselines/sigmarl_original.json").resolve(): "sigmarl",
@@ -16,7 +16,7 @@ profile_method = original_profiles.get(Path(args.config).resolve()) if args.conf
 if profile_method and args.method not in ("nod", profile_method):
     parser.error("--method disagrees with the selected original baseline profile")
 method = profile_method or args.method
-if method != "nod":
+if method not in {"nod", "ppo"}:
     from baselines.original_sigmarl.runtime import PROJECT_ROOT, launch_worker
     config = Path(args.config or ("configs/baselines/" + method + "_original.json"))
     if not config.is_absolute():
@@ -29,7 +29,15 @@ from utilities.helper_training import Parameters
 
 config_file = args.config or config_file
 parameters = Parameters.from_json(config_file)
+if method == "ppo" and (any(getattr(parameters, name) for name in (
+        "is_using_nod_opinion", "is_using_nod_actor", "is_using_safety_critic",
+        "is_using_safety_value_shadow", "is_using_safety_constraint",
+        "is_using_deadlock_critic", "is_using_prioritized_marl"))
+        or parameters.safety_control_mode != "legacy_q"):
+    parser.error("--method ppo requires a task-only configuration with NOD/Safety/priority disabled")
 print(f"[INFO] Config: {config_file}; safety mode: {parameters.safety_control_mode}; output: {parameters.where_to_save}")
+print(f"[INFO] Task reward: {parameters.reward_profile}; "
+      f"NOD={parameters.is_using_nod_opinion}; Safety Value={parameters.is_using_safety_value_shadow}")
 print(f"[INFO] PPO profile: {parameters.ppo_training_profile}; epochs={parameters.num_epochs}; "
       f"lr={parameters.lr}; GAE lambda={parameters.lmbda}; clip={parameters.clip_epsilon}")
 print(f"[INFO] Safety training: {parameters.safety_training_mode}; "
@@ -41,6 +49,10 @@ if parameters.safety_control_mode == "dgppo":
           f"{parameters.dgppo_road_alpha_recovery}; opinion gain={parameters.dgppo_alpha_gain}; "
           f"deadzone={parameters.dgppo_opinion_deadzone}")
 print(f"[INFO] Actor opinion input: {parameters.nod_actor_opinion_mode}")
+print(f"[INFO] Vehicle risk: {parameters.vehicle_risk_geometry}; "
+      f"clearance buffer={parameters.vehicle_clearance_buffer}m; "
+      f"rate limits={parameters.control_rate_limits}; "
+      f"continuity weight={parameters.control_continuity_weight}")
 if parameters.is_using_nod_opinion:
     print(f"[INFO] NOD evidence: {parameters.nod_evidence_mode}, "
           f"target={parameters.nod_evidence_target}; variance={parameters.nod_variance_mode}, "
