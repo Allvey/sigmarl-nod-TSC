@@ -6,8 +6,8 @@ method, reusable repository details, or an earlier experiment.
 ## Current method
 
 - [PPO_SIGMARL160_REWARD.md](current/PPO_SIGMARL160_REWARD.md): task-only PPO,
-  NOD/Safety disabled, official 1.6.0 default distance reward, isolated training
-  and visualization commands.
+  NOD/Safety disabled, official 1.6.0 default distance reward and an independent
+  local-motion CBF reward comparison, isolated training and visualization commands.
 
 - [FOOTPRINT_CONTROL.md](current/FOOTPRINT_CONTROL.md): shared vehicle-footprint
   safety/NOD geometry, actuator rate limits, direct PPO continuity regularization,

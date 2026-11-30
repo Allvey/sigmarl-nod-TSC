@@ -756,7 +756,11 @@ class Parameters:
         is_add_noise: bool = True,  # Whether to add noise to observations
         is_observe_ref_path_other_agents: bool = False,  # Whether to observe the reference paths of other agents
         is_use_mtv_distance: bool = True,  # Whether to use MTV-based (Minimum Translation Vector) distance or c2c-based (center-to-center) distance.
-        reward_profile: str = "legacy",  # opt-in upstream 1.6.0 default distance reward
+        reward_profile: str = "legacy",  # distance alignment or local-motion CBF variant
+        cbf_reward_alpha: float = 5.0,  # 1/s; h_dot + alpha*h
+        cbf_reward_normalizer: float = 0.2,  # fixed scale in m^2/s
+        cbf_reward_lookahead: float = 1.0,  # seconds; relevance/closest-approach mask
+        cbf_reward_vehicle_weight: float = 0.2,
         vehicle_risk_geometry: str = "center",  # opt-in shared footprint semantics
         vehicle_circle_count: int = 3,
         vehicle_clearance_buffer: float = 0.02,
@@ -951,11 +955,20 @@ class Parameters:
         safety_finetune_target_kl: float = 0.01,
         dgppo_task_mode: str = "gated",  # additive retains task advantages on unsafe samples
     ):
-        if reward_profile not in {"legacy", "sigmarl160_distance"}:
+        if reward_profile not in {"legacy", "sigmarl160_distance", "cbf_vehicle"}:
             raise ValueError("Unknown task reward profile")
         if reward_profile == "sigmarl160_distance" and is_use_mtv_distance:
             raise ValueError("sigmarl160_distance profile requires c2c distances")
         self.reward_profile = reward_profile
+        if (not all(math.isfinite(v) and v > 0 for v in (
+                cbf_reward_alpha, cbf_reward_normalizer, cbf_reward_lookahead))
+                or not math.isfinite(cbf_reward_vehicle_weight)
+                or cbf_reward_vehicle_weight < 0):
+            raise ValueError("Invalid CBF reward parameters")
+        self.cbf_reward_alpha = cbf_reward_alpha
+        self.cbf_reward_normalizer = cbf_reward_normalizer
+        self.cbf_reward_lookahead = cbf_reward_lookahead
+        self.cbf_reward_vehicle_weight = cbf_reward_vehicle_weight
         if vehicle_risk_geometry not in {"center", "multi_circle"}:
             raise ValueError("Invalid vehicle risk geometry")
         if type(vehicle_circle_count) is not int or vehicle_circle_count < 1:

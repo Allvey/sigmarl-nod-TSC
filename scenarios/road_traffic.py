@@ -135,7 +135,8 @@ class ScenarioRoadTraffic(BaseScenario):
         reward_progress = (
             kwargs.pop("reward_progress", 10) / r_p_normalizer
         )  # Reward for moving along reference paths
-        if getattr(getattr(self, "parameters", None), "reward_profile", "legacy") == "sigmarl160_distance":
+        if getattr(getattr(self, "parameters", None), "reward_profile", "legacy") in {
+                "sigmarl160_distance", "cbf_vehicle"}:
             reward_progress = .1
         reward_vel = (
             kwargs.pop("reward_vel", 5) / r_p_normalizer
@@ -1893,6 +1894,30 @@ class ScenarioRoadTraffic(BaseScenario):
                 is_collide_with_agents.any(-1), is_collide_with_lanelets,
                 self.collisions.with_exit_segments[:, agent_index],
                 ego_index=agent_index, testing=self.parameters.is_testing_mode,
+            ))
+        elif self.parameters.reward_profile == "cbf_vehicle":
+            from utilities.task_reward import cbf_vehicle_reward, vehicle_cbf_violation
+            p = self.parameters
+            violation = torch.zeros_like(reward_movement)
+            if not p.is_testing_mode:
+                # Reward is evaluated after dynamics: use realized velocities,
+                # including actuator/drag effects, rather than intended controls.
+                geometry = geometry_options(p)
+                geometry.update(length=self.agent_length, width=self.agent_width)
+                violation = vehicle_cbf_violation(
+                    torch.stack([a.state.pos for a in self.world.agents], dim=1),
+                    torch.stack([a.state.vel for a in self.world.agents], dim=1),
+                    torch.cat([a.state.rot for a in self.world.agents], dim=-1),
+                    torch.cat([a.state.ang_vel for a in self.world.agents], dim=-1),
+                    ego_index=agent_index, geometry=geometry,
+                    alpha=p.cbf_reward_alpha, normalizer=p.cbf_reward_normalizer,
+                    lookahead=p.cbf_reward_lookahead,
+                )
+            self.rew.copy_(cbf_vehicle_reward(
+                reward_movement, self.distances.boundaries[:, agent_index], violation,
+                is_collide_with_agents.any(-1), is_collide_with_lanelets,
+                self.collisions.with_exit_segments[:, agent_index],
+                vehicle_weight=p.cbf_reward_vehicle_weight, testing=p.is_testing_mode,
             ))
 
         # [update] previous positions and short-term reference paths

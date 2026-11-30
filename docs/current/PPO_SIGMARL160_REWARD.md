@@ -67,3 +67,108 @@ python main_testing.py --method ppo --scenarios intersection_1 intersection_2 in
 ```bash
 python -m pytest tests/test_sigmarl160_reward.py -q
 ```
+
+## 独立对照：用运动相关 CBF 违规替换近车距离惩罚
+
+配置：`configs/current/ppo_cbf_vehicle.json`，奖励名称 `cbf_vehicle`。
+这是受 1.6.0 CBF 思路启发的本地运动版本，**不是其 TTCBF/QP 分支的完整复现**。
+保留上面距离分支的前进项、近道路边界项、测试模式奖励，以及原有碰撞判定与重置。
+只将训练时的近车距离求和项改成有界的最严重 CBF 违规项，不叠加两种近车惩罚：
+
+\[
+r_i=\operatorname{clip}\bigl(r_{\rm progress}
+-0.2\,\mathrm{near\_road}-w_v\,v_i,-1,1\bigr).
+\]
+
+### 车身几何与运动信息
+
+每辆车按纵向分成 3 个小矩形，每段用外接圆覆盖；采用实际车长、车宽。
+设圆半径为 \(r\)，车体位置、朝向、速度、角速度为 \(x_i,\theta_i,v_i,\omega_i\)，
+第 \(k\) 个圆相对车体中心的世界坐标偏移为 \(o_{ik}\)，则
+
+\[
+c_{ik}=x_i+o_{ik},\qquad
+\dot c_{ik}=v_i+\omega_i J o_{ik},\qquad
+J=\begin{bmatrix}0&-1\\1&0\end{bmatrix}.
+\]
+
+使用仿真一步执行后的实际速度和角速度，包含执行器与 VMAS 阻力的结果。
+奖励因当前动作造成的实际运动而变化；不读取邻车预定动作、未来加速度、参考路线，
+也不把期望速度直接视为实际执行速度。训练奖励遍历场景中的其他车辆；
+Actor 的局部观测与原配置相同，并未扩展可观测邻车数量。
+
+### CBF 违规与安全会车排除
+
+对每个车身覆盖圆对定义 \(p=c_{jl}-c_{ik}\)、\(u=\dot c_{jl}-\dot c_{ik}\)：
+
+\[
+h=\|p\|^2-(2r+d_b)^2,\qquad
+m=2p^\top u+\alpha h.
+\]
+
+这里 \(h\ge0\) 是圆对净空充足，\(m\ge0\) 是一阶 CBF 条件。
+使用当前圆心速度作短时线性外推：
+
+\[
+t^*=\operatorname{clip}\left(-\frac{p^\top u}{\|u\|^2},0,T\right),\qquad
+g=\operatorname{clip}\left(\frac{2r+d_b-\|p+t^*u\|}{\max(d_b,\varepsilon)},0,1\right).
+\]
+
+零相对速度时取 \(t^*=0\)，\(\varepsilon=10^{-6}\,\mathrm m\)。相关性权重
+在缓冲区外为 0，进入缓冲区后连续增加，圆相接触时为 1，避免二值掩码在临界处跳变：
+
+\[
+v_i=\max_{j\ne i,k,l}
+g_{ik,jl}\,\operatorname{clip}(-m_{ik,jl}/m_{\rm nom},0,1).
+\]
+
+这样，同样距离的接近、驶离和停止状态可得到不同惩罚；横向净空足够的相邻车道
+会车不会仅因距离减小受罚。取最严重项，车辆数增多不会直接造成惩罚线性累积。
+归一化尺度固定，避免当前其他车辆改变同一违规量的惩罚尺度。
+
+| 配置字段 | 初值 | 意义 |
+|---|---:|---|
+| `vehicle_circle_count` | 3 | 每车覆盖圆数量 |
+| `vehicle_clearance_buffer` | 0.02 m | 圆覆盖之外的净空缓冲 |
+| `cbf_reward_alpha` | 5 s⁻¹ | 安全余量允许下降的速率；安全侧越大越宽松 |
+| `cbf_reward_normalizer` | 0.2 m²/s | CBF 违规的固定归一化尺度 |
+| `cbf_reward_lookahead` | 1 s | 净空相关性权重的预测时域 |
+| `cbf_reward_vehicle_weight` | 0.2 | 最严重近车违规的最大惩罚幅值 |
+
+在安全侧，增大 \(\alpha\) 会放宽条件；越界后其作用不同，不能笼统理解为全局惩罚权重。
+这只是奖励塑形：没有 QP 动作修正或逐步强制约束，且相关性掩码与线性预测均为近似，
+不构成无碰撞保证。该修改没有添加转向/速度平滑损失，因此震荡是否改善要由实际测试确认。
+
+### 训练与可视化
+
+保持距离基线的种子、4 车、250 轮、PPO 超参数、网络、观测和控制执行相同。
+仍关闭 NOD、Safety Value、Safety Critic、优先级、控制限幅与连续性损失，从头训练：
+
+```bash
+python main_training.py --method ppo --config configs/current/ppo_cbf_vehicle.json
+```
+
+独立输出，不覆盖距离基线：
+
+```text
+checkpoints/ppo_cbf_vehicle/seed5080868027432654403/
+```
+
+训练后，在同一个环境种子上测试：
+
+```bash
+python main_testing.py --method ppo \
+  --model-path checkpoints/ppo_cbf_vehicle/seed5080868027432654403/ \
+  --scenario intersection_3 --env-seed 101 --no-speed-print
+```
+
+视频在该模型目录的 `visualization/intersection_3/envseed101_<reward前缀>/video.mp4`。
+不指定 `--model-path` 时，`--method ppo` 仍使用原来的距离奖励模型。
+先比较车车碰撞、通行速度与速度/转向震荡；这两种奖励的训练回报数值不能直接排名。
+性能确认后再决定是否叠加 NOD/Safety，不在本轮同时修改这些机制。
+
+针对性检查（不启动训练或视频测试）：
+
+```bash
+python -m pytest tests/test_cbf_vehicle_reward.py tests/test_sigmarl160_reward.py -q
+```

@@ -38,6 +38,13 @@ if method == "ppo" and (any(getattr(parameters, name) for name in (
 print(f"[INFO] Config: {config_file}; safety mode: {parameters.safety_control_mode}; output: {parameters.where_to_save}")
 print(f"[INFO] Task reward: {parameters.reward_profile}; "
       f"NOD={parameters.is_using_nod_opinion}; Safety Value={parameters.is_using_safety_value_shadow}")
+if parameters.reward_profile == "cbf_vehicle":
+    print(f"[INFO] CBF reward: alpha={parameters.cbf_reward_alpha}/s; "
+          f"fixed scale={parameters.cbf_reward_normalizer}m^2/s; "
+          f"lookahead={parameters.cbf_reward_lookahead}s; "
+          f"vehicle weight={parameters.cbf_reward_vehicle_weight}; "
+          f"{parameters.vehicle_circle_count} cover circles, "
+          f"buffer={parameters.vehicle_clearance_buffer}m; worst pair, observed motion")
 print(f"[INFO] PPO profile: {parameters.ppo_training_profile}; epochs={parameters.num_epochs}; "
       f"lr={parameters.lr}; GAE lambda={parameters.lmbda}; clip={parameters.clip_epsilon}")
 print(f"[INFO] Safety training: {parameters.safety_training_mode}; "
