@@ -3,7 +3,7 @@ import cv2
 import numpy as np
 
 
-def detect_tags(image):
+def detect_tags(image, scales=(1.0, 0.5)):
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
     parameters = (cv2.aruco.DetectorParameters() if hasattr(cv2.aruco, "DetectorParameters")
                   else cv2.aruco.DetectorParameters_create())
@@ -15,7 +15,7 @@ def detect_tags(image):
         cv2.setNumThreads(1)
         parameters.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_APRILTAG
     found = {}
-    for scale in (1.0, 0.5):
+    for scale in scales:
         scaled = image if scale == 1 else cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
         if hasattr(cv2.aruco, "ArucoDetector"):
             corners, ids, _ = cv2.aruco.ArucoDetector(dictionary, parameters).detectMarkers(scaled)

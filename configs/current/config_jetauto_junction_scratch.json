@@ -151,5 +151,8 @@
     "nod_variance_mode": "learned",
     "nod_evidence_mode": "geometric",
     "nod_min_log_sigma": -2.5,
-    "nod_max_log_sigma": 0.6931471805599453
+    "nod_max_log_sigma": 0.6931471805599453,
+    "actor_loc_limit": 3.0,
+    "actor_scale_min": 0.05,
+    "ppo_target_kl": 0.01
 }

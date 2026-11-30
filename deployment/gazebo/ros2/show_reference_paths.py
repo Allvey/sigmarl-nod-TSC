@@ -47,6 +47,9 @@ def main():
     xml = None
     if not args.clear:
         metadata_path = ROOT / "generated/ros2/arena_metadata.json"
+        metadata = json.loads(metadata_path.read_text())
+        if metadata["map"].get("marking_style") == "sparse_junction":
+            raise ValueError("Sparse junction keeps reference paths out of camera images. Use camera-view; references --clear remains available.")
         manifest = json.loads((ROOT / "runtime/ros2/policy_manifest.json").read_text())
         geometry = json.loads((ROOT / "generated/ros2/cpm_map.json").read_text())
         if hashlib.sha256(metadata_path.read_bytes()).hexdigest() != manifest["scene_sha256"] or json_sha256(geometry) != manifest["geometry_sha256"]:
@@ -76,7 +79,8 @@ def main():
             response = call("/spawn_entity", SpawnEntity, request)
             if not response.success:
                 raise RuntimeError(response.status_message)
-            print("Actual policy references: car_0=cyan, car_1=magenta, car_2=lime")
+            print("Actual policy references: " + ", ".join(
+                name + "=" + color for name, color in zip(manifest["reference_paths_world_m"], ("cyan", "magenta", "lime", "violet"))))
         else:
             print("Policy reference display cleared")
     finally:

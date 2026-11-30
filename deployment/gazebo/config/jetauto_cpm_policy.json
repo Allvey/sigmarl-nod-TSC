@@ -1,0 +1,8 @@
+{
+  "extends": "vmas_cpm_mixed.json",
+  "robot_type": "jetauto",
+  "vehicle": {"length": 0.302, "width": 0.26, "tag_height": 0.35,
+              "max_speed": 0.5, "max_lateral_speed": 0.5, "max_yaw_rate": 1.5},
+  "policy": {"speed_limit": 0.5},
+  "hardware": {"controller": "Jetson Orin Nano Super 4GB", "lidar": "SLAMTEC A1", "ros_distro": "humble"}
+}

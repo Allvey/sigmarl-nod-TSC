@@ -939,7 +939,16 @@ class Parameters:
         safety_finetune_lr: float = 5e-5,
         safety_finetune_target_kl: float = 0.01,
         dgppo_task_mode: str = "gated",  # additive retains task advantages on unsafe samples
+        actor_loc_limit: float = 0.,  # 0 retains historical unbounded Gaussian location
+        actor_scale_min: float = 0.0001,
+        ppo_target_kl: float = 0.,  # optional trust-region stopping during scratch PPO too
     ):
+        if not (0 <= actor_loc_limit < float("inf") and 0 < actor_scale_min <= 1
+                and 0 <= ppo_target_kl < float("inf")):
+            raise ValueError("Invalid Actor distribution/PPO numerical settings")
+        self.actor_loc_limit = float(actor_loc_limit)
+        self.actor_scale_min = float(actor_scale_min)
+        self.ppo_target_kl = float(ppo_target_kl)
         if nod_observation_mode not in {"legacy_paths", "local_kinematics"}:
             raise ValueError("Invalid NOD observation mode")
         if nod_observation_mode == "local_kinematics" and is_observe_ref_path_other_agents:

@@ -149,6 +149,7 @@ def add_jetauto(world, car, config, source_model, poses):
         element(controller, name, config["vehicle"][name])
     element(controller, "base_frame", car["name"] + "/base_footprint")
     element(controller, "command_topic", config["interfaces"]["command_topic"])
+    element(controller, "world_velocity_commands", str(config.get("actuator", {}).get("world_velocity_commands", False)).lower())
     element(controller, "lidar_frame", car["name"] + "/lidar_frame")
     element(controller, "lidar_xyz", numbers(lidar_pose[:3, 3]))
     element(controller, "lidar_yaw", yaw)

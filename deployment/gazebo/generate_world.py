@@ -162,7 +162,7 @@ def validate(config):
         raise ValueError("Camera field of view must be between 0 and pi")
     footprint_x = 2 * camera["height"] * math.tan(camera["horizontal_fov"] / 2)
     footprint_y = footprint_x * camera["height_pixels"] / camera["width"]
-    if footprint_x < width or footprint_y < height:
+    if not config.get("cameras") and (footprint_x < width or footprint_y < height):
         raise ValueError("Overhead camera does not cover the whole arena")
     tags = [t["id"] for t in config["ground_tags"]] + [c["tag_id"] for c in config["cars"]]
     if len(tags) != len(set(tags)) or any(not 0 <= tag < 587 for tag in tags):
@@ -238,8 +238,10 @@ def generate(config, destination):
     box(floor, "floor", (sx, sy, 0.04), (0, 0, -0.02, 0, 0, 0), (0.14, 0.24, 0.18, 1), True)
     if cpm:
         from cpm_map import write_mesh
+        from cpm_markings import physical_markings
+        paint = physical_markings(cpm, config["map"])
         mesh_path = destination / "cpm_road.dae"
-        cpm["mesh_triangles"] = write_mesh(cpm, config["map"], mesh_path)
+        cpm["mesh_triangles"] = write_mesh(cpm, config["map"], mesh_path, paint)
         visual = element(floor, "visual", name="cpm_road")
         element(element(element(visual, "geometry"), "mesh"), "uri", mesh_path.as_uri())
         element(visual, "cast_shadows", "false")
@@ -261,28 +263,36 @@ def generate(config, destination):
     else:
         for car in config["cars"]:
             add_car(world, car, config["vehicle"])
-    camera = config["camera"]
-    link = static_model(world, "overhead_camera")
-    sensor = element(link, "sensor", name="overhead", type="camera")
-    element(sensor, "pose", f"0 0 {camera['height']} 0 {math.pi / 2} {math.pi / 2}")
-    element(sensor, "always_on", "true")
-    element(sensor, "update_rate", camera["fps"])
-    optics = element(sensor, "camera")
-    element(optics, "horizontal_fov", camera["horizontal_fov"])
-    image = element(optics, "image")
-    for key, value in (("width", camera["width"]), ("height", camera["height_pixels"]), ("format", "R8G8B8")):
-        element(image, key, value)
-    clip = element(optics, "clip")
-    element(clip, "near", 0.05)
-    element(clip, "far", max(10, camera["height"] * 3))
-    if config.get("ros_version") == 2:
-        plugin = element(sensor, "plugin", name="overhead_ros2", filename="libgazebo_ros_camera.so")
-        ros = element(plugin, "ros")
-        element(ros, "namespace", "/")
-        element(plugin, "camera_name", "overhead_camera")
-        element(plugin, "frame_name", "overhead_camera_optical")
-    else:
-        element(sensor, "plugin", name="sigmarl_camera", filename="libsigmarl_camera.so")
+    from camera_setup import definitions
+    camera_definitions = definitions(config)
+    for camera in camera_definitions:
+        model_name = camera.get("model_name", camera["name"])
+        link = static_model(world, model_name)
+        camera_model = world.find("model[@name='%s']" % model_name)
+        element(camera_model, "pose", numbers(camera["gazebo_pose"]))
+        if camera.get("visual_model") == "os05a10_usb_camera_a":
+            from os05a10_model import add_visuals
+            add_visuals(link)
+        sensor = element(link, "sensor", name="overhead", type="camera")
+        element(sensor, "pose", "0 0 0 0 0 0")
+        element(sensor, "always_on", "true")
+        element(sensor, "update_rate", camera["fps"])
+        optics = element(sensor, "camera")
+        element(optics, "horizontal_fov", camera["horizontal_fov"])
+        image = element(optics, "image")
+        for key, value in (("width", camera["width"]), ("height", camera["height_pixels"]), ("format", "R8G8B8")):
+            element(image, key, value)
+        clip = element(optics, "clip")
+        element(clip, "near", 0.05)
+        element(clip, "far", max(10, camera["height"] * 3))
+        if config.get("ros_version") == 2:
+            plugin = element(sensor, "plugin", name="overhead_ros2_" + camera["name"], filename="libgazebo_ros_camera.so")
+            ros = element(plugin, "ros")
+            element(ros, "namespace", "/")
+            element(plugin, "camera_name", camera["name"])
+            element(plugin, "frame_name", camera["frame"])
+        else:
+            element(sensor, "plugin", name="sigmarl_camera", filename="libsigmarl_camera.so")
     destination.mkdir(parents=True, exist_ok=True)
     path = destination / "arena.world"
     ET.ElementTree(sdf).write(str(path), encoding="utf-8", xml_declaration=True)
@@ -293,8 +303,10 @@ def generate(config, destination):
         metadata["map"]["geometry_sha256"] = json_sha256(cpm)
         metadata["map"]["lanelet_count"] = len(cpm["lanelets"])
         metadata["map"]["route_counts"] = {name: len(routes) for name, routes in cpm["routes"].items()}
+        metadata["physical_markings"] = paint
     metadata.update({"tag_dictionary": "DICT_APRILTAG_36h11", "frame": "map",
-                     "camera_optical_pose": {"xyz": [0, 0, camera["height"]], "quaternion_xyzw": [1, 0, 0, 0]},
+                     "camera_optical_pose": camera_definitions[0]["optical_pose"],
+                     "camera_definitions": camera_definitions,
                      "tag_size_definition": "Black border side in metres; white quiet zone excluded",
                      "tag_bitmap_axes": "right = local +X; top = local +Y",
                      "vehicle_reference": ("Centered rectangular base_footprint; +X forward, +Y left" if config.get("robot_type") == "vmas_box"

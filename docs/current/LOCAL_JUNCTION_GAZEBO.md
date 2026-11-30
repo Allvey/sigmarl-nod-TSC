@@ -1,6 +1,10 @@
 # CPM 局部双车道路口：三车对照实验
 
-当前 Gazebo 默认场景为 `CPM_mixed_local_2lane`：保留 CPM_mixed 的路口交互实验形式，
+本文保留局部路口实验记录。2026-11-30 起默认 Gazebo 场景已恢复
+[完整 CPM_mixed](CPM_MIXED_GAZEBO.md)；下文启动局部场景时，请显式使用
+`gui --config vmas_local_junction.json`，无窗口时使用 `run --config vmas_local_junction.json`。
+
+本文的局部场景为 `CPM_mixed_local_2lane`：保留 CPM_mixed 的路口交互实验形式，
 道路改为双向共两车道（每个方向一条），四个方向只保留短引道。三台车辆的生成、
 通行和退出都发生在这个局部区域，没有外围环路。
 
@@ -24,10 +28,10 @@
 bash deployment/gazebo/launch_jetauto.sh stop
 
 # 默认局部双车道路口，打开 Gazebo 窗口
-bash deployment/gazebo/launch_jetauto.sh gui
+bash deployment/gazebo/launch_jetauto.sh gui --config vmas_local_junction.json
 
 # 或者无窗口运行，仍渲染俯拍图像
-bash deployment/gazebo/launch_jetauto.sh
+bash deployment/gazebo/launch_jetauto.sh run --config vmas_local_junction.json
 ```
 
 当前默认启动后车辆静止，另开终端执行 `policy --duration 60` 启动模型。
@@ -43,7 +47,7 @@ bash deployment/gazebo/launch_jetauto.sh
 bash deployment/gazebo/launch_jetauto.sh gui --config jetauto_local_junction.json
 ```
 
-切回训练尺寸车辆同理使用 `gui --config vmas_local_junction.json`，或直接使用默认 `gui`。
+切回此局部场景的训练尺寸车辆，使用 `gui --config vmas_local_junction.json`。
 
 另开终端操作：
 

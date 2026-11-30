@@ -135,8 +135,115 @@ Actor 仍输出 `[v, δ]`。使用现有 Gazebo 桥接的虚拟自行车映射�
 ## 训练
 
 使用主机 `sigmarl` 环境，不需要启动 Gazebo 或 ROS2。
-当前提供 Actor/NOD 从头联合训练配置，输出保存到独立目录。
-它不是原实验“候选 NOD 监督训练后冻结，再训练控制”的分阶段复现配置。
+
+### 当前建议：先验证确定性通行能力
+
+`20261129_211320/01_joint` 的第 115 批快照显示，安全优势在第 21 批启用后造成强任务屏蔽和 KL 停止。
+第 23 批保存的最佳权重，确定性回放停车比例约 87%，不能据训练碰撞下降认为学会了安全通行。
+因此先运行独立通行对照，不接着执行旧第二阶段。
+
+新配置 `00_navigation.json` 与原 `01_joint.json` 相比，仅关闭 Actor 的安全约束反馈及意见调节 α，
+并更换输出目录。保持原始奖励、地图、三车、动力学、NOD 监督和数值保护，NOD、Safety Value 继续独立学习。
+Safety Value 仍使用 DGPPO 目标训练；`is_using_safety_constraint=false` 保证超过原 20 批预热也不会改写 Actor 优势。
+导航阶段默认 250 批，每批 4096 团队帧，不要求先跑完整轮次才能评估。
+
+```bash
+cd ~/Projects/sigmarl-nod-TSC
+conda activate sigmarl
+export WANDB_MODE=offline
+export JETAUTO_NAV_RUN="outputs/current/jetauto_junction/nod_navigation/$(date +%Y%m%d_%H%M%S)"
+
+python scripts/train_jetauto_staged.py --run-dir "$JETAUTO_NAV_RUN" --stage navigation
+```
+
+先在约第 30～50 批保存检查点后，用另一个终端冻结权重评估：
+
+```bash
+conda activate sigmarl
+# 替换为上面实际生成的目录，不要在这里重新生成时间戳。
+export JETAUTO_NAV_RUN="outputs/current/jetauto_junction/nod_navigation/<本次时间>"
+python scripts/evaluate_jetauto_nod.py \
+  --model-path "$JETAUTO_NAV_RUN/00_navigation" --num-envs 16 --steps 512 --seed 101
+```
+
+默认使用确定性 Actor，结果保存在本次模型的 `evaluation/<时间>/safety_summary.json`，
+含安全出口通行量、停车比例、均速、路线偏差、车车与道路接触及奖励分项。
+评估独立运行，不修改或中断训练。`--stochastic-actions` 用于探索动作对照，不能替代确定性通行评价；
+训练完整结束后，可加 `--final-checkpoint` 比较最终权重。
+
+先检查确定性通行量能否持续提升、停车和路线偏差能否下降，再判断后续安全微调。
+不要仅按奖励正负、训练是否满 250 批或碰撞频率下降决定切换。
+`navigation` 完成不会生成旧 `joint` 的完成标记，不能自动进入旧 `control` 阶段。
+
+### 保留对照：Gazebo 对应场景的 NOD 两阶段联合训练
+
+2026-11-29 已提供 `configs/current/jetauto_error_scale/01_joint.json`、`02_control.json`：
+沿用 `error_scale_scratch` 的从零两阶段方法，将场景替换为 `CPM_mixed_jetauto`、三台 JetAuto。
+它不依赖历史 `reward7.21`，也不加载原四车检查点；训练策略需要在新场景重新学习。
+
+| 阶段 | 批数 | 更新内容 | 学习率 |
+| --- | ---: | --- | --- |
+| joint / 01_joint | 250 | Actor、消息网络、任务 Critic、监督 NOD、独立 Safety Value | Actor/消息 2e−4，NOD 1e−3 |
+| control / 02_control | 70 | NOD 全程冻结；前 20 批 Value 预热，后 50 批控制器和 Value 微调 | Actor/消息 5e−5，KL 阈值 0.01 |
+
+两阶段均采用原始 CPM 奖励 `cpm_original`、seed 5080868027432654403、32 并行环境、
+4096 团队帧/批、128 步、minibatch 512、最多 60 个 PPO epochs。
+NOD 阶段一每批监督更新，阶段二参数冻结但意见在线演化；使用原 gated DGPPO 安全优势。
+
+数值保护（2026-11-29）：两阶段的高斯位置参数采用 `3*tanh(loc/3)` 限制，
+标准差范围为 `[0.05, 1]`，防止 Tanh 动作分布严重饱和后概率比溢出。
+阶段一也启用 `ppo_target_kl=0.01`，不再只在第二阶段启用 KL 停止；
+每次损失计算前检查概率比和 KL，超过阈值结束当前批次的后续 PPO 更新，重新采样。
+优势、奖励和实际 PPO 比率公式不作截断替换。梯度非有限时在优化器更新前报错。
+历史检查点缺失这些字段时保留旧分布设置；新模型的元数据、场景契约记录新设置，
+VMAS 回放和 Gazebo 桥接通过同一 Actor 工厂加载这些字段。
+
+若旧运行在约第 22 批报 `combined_loss.isinf()`：这是启用安全优势后策略饱和导致的数值问题，
+应使用修复后的配置和新的实验目录重训；原运行权重保留作诊断，不直接当作已完成的第一阶段。
+启动器检查两阶段 `policy_numerics` 一致；第一阶段未完成时禁止开始第二阶段。
+非有限损失会在输出目录的 `numerical_failure/` 保存具体损失、概率比、优势及复现张量。
+
+```bash
+cd ~/Projects/sigmarl-nod-TSC
+conda activate sigmarl
+export WANDB_MODE=offline
+
+# 设置一次实验目录；第二阶段使用同一个值。
+export JETAUTO_RUN="outputs/current/jetauto_junction/nod_two_stage/$(date +%Y%m%d_%H%M%S)"
+
+# 第一阶段，正常结束后再执行下一条。
+python scripts/train_jetauto_staged.py --run-dir "$JETAUTO_RUN" --stage joint
+
+# 第二阶段，自动读取本次 01_joint/final 的四组网络。
+python scripts/train_jetauto_staged.py --run-dir "$JETAUTO_RUN" --stage control
+
+# VMAS 中查看训练后的三车场景。
+python main_testing.py --method nod --scenario CPM_mixed_jetauto \
+  --model-path "$JETAUTO_RUN/02_control" --max-steps 1200 --no-speed-print
+```
+
+新终端请将 `JETAUTO_RUN` 设置为第一阶段实际输出的实验目录，不要再次生成时间戳。
+启动器会检查阶段完成标记、四组权重、奖励、车辆尺寸、S/T 和地图摘要；输出已有权重时拒绝覆盖。
+训练目录含 `scene_contract.json`、有效 `launch_config.json` 和成功完成后的 `stage_complete.json`。
+可以在全新目录给两条训练命令都加 `--smoke`，验证两批次交接；正式第二阶段不能加载 smoke 第一阶段。
+短训只验证流程，不能证明收敛或安全性。
+
+训练结束后，在 Gazebo 验证：
+
+```bash
+bash deployment/gazebo/launch_jetauto.sh gui --config jetauto_training_junction.json
+
+# 另一终端，先设置为同一个 JETAUTO_RUN，再执行：
+bash deployment/gazebo/launch_jetauto.sh policy \
+  --model-path "$JETAUTO_RUN/02_control" --duration 30
+```
+
+若已有其他 profile 的 Gazebo 容器在运行，先结束该场景，再加载 JetAuto 训练 profile。
+VMAS 训练模型复用了 Gazebo 路面几何和桥接平面执行器参数，Gazebo 中仍需验证实际物理与时序差异。
+
+### 原有单阶段入口
+
+单阶段 Actor/NOD 联合训练入口继续保留，默认 seed 101、250 批，无第二阶段自动交接。
 
 ```bash
 conda activate sigmarl

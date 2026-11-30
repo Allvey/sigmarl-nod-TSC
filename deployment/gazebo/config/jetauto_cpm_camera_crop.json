@@ -1,0 +1,14 @@
+{
+  "extends": "jetauto_cpm_policy.json",
+  "map": {"crop_bounds": [-2.5, 2.5, -2.5, 2.5],
+          "marking_style": "sparse_junction", "divider_end_m": 1.25,
+          "show_policy_references": false},
+  "camera": {"height": 2.5, "width": 2592, "height_pixels": 1944,
+             "horizontal_fov": 1.455759306, "fps": 15,
+             "visual_model": "os05a10_usb_camera_a"},
+  "camera_model_note": "OS05A10 5MP USB Camera (A): dimensioned visual approximation (not official CAD), 25x25x22.1 mm. Approximate 96 degree diagonal FoV. Real distortion, rolling shutter and calibration are not simulated.",
+  "cameras": [
+    {"name": "overhead_camera", "model_name": "OS05A10_camera_0", "x": 0, "y": -1.9, "target": [0, 0, 0.35]},
+    {"name": "overhead_camera_1", "model_name": "OS05A10_camera_1", "x": 0, "y": 1.9, "target": [0, 0, 0.35]}
+  ]
+}

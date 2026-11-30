@@ -23,24 +23,41 @@ from utilities.helper_scenario import get_distances_between_agents
 from utilities.mappo_cavs import mappo_cavs
 from utilities.sota_evaluation import select_best_checkpoint
 from utilities.constants import AGENTS, SCENARIOS
-from policy_contract import PROTOCOL, atomic_json, json_sha256, receive_packet, send_packet
+from policy_contract import PROTOCOL, atomic_json, json_sha256, receive_packet, send_packet, resolve_speed_limit
 from local_junction import select_route_indices, shared_road_boundaries, validate_reference_routes
 
 
 class ExternalPolicy:
-    def __init__(self, model_path, metadata, geometry, space_scale=3.0, speed_limit=0.2, maneuver="configured"):
+    def __init__(self, model_path, metadata, geometry, space_scale=3.0, speed_limit=None, maneuver="configured", state_source="camera"):
+        if state_source not in ("camera", "ground_truth"):
+            raise ValueError("Unsupported state source")
         torch.set_num_threads(1)
         self.metadata = metadata
+        speed_limit = resolve_speed_limit(speed_limit, metadata)
         self.names = [car["name"] for car in metadata["cars"]]
         self.n_agents = len(self.names)
-        if metadata.get("scenario") != "CPM_mixed_local_2lane" or self.n_agents not in (3, 4):
+        self.canonical_cpm = metadata.get("scenario") == "CPM_mixed"
+        self.model_origin = np.array(geometry["source_center"] if self.canonical_cpm else [0., 0.])
+        if metadata.get("scenario") not in ("CPM_mixed_local_2lane", "CPM_mixed") or self.n_agents not in (3, 4):
             raise ValueError("This adapter requires a three- or four-car local two-lane junction")
-        validate_reference_routes(metadata, geometry)
+        if self.canonical_cpm:
+            from cpm_map import read_map
+            canonical_geometry = {k: v for k, v in geometry.items() if k != "mesh_triangles"}
+            expected_geometry = read_map(space_scale)
+            if metadata["map"].get("crop_bounds"):
+                from cpm_crop import apply_crop
+                expected_geometry = apply_crop(expected_geometry, metadata["map"]["crop_bounds"])
+            if json_sha256(expected_geometry) != json_sha256(canonical_geometry):
+                raise ValueError("CPM geometry differs from the canonical training map or scale")
+        else:
+            validate_reference_routes(metadata, geometry)
         geometry_hash = json_sha256(geometry)
         if metadata["map"].get("geometry_sha256", geometry_hash) != geometry_hash:
             raise ValueError("Scene metadata and reference geometry hashes disagree")
         _, data_path, self.prefix = select_best_checkpoint(Path(model_path))
         parameters = SaveData.from_dict(json.loads(data_path.read_text())).parameters
+        if self.canonical_cpm and (parameters.scenario_type != "CPM_mixed" or parameters.n_agents != self.n_agents):
+            raise ValueError("Canonical CPM deployment requires a matching CPM_mixed checkpoint and vehicle count")
         if not (parameters.is_using_nod_actor and parameters.is_using_nod_opinion and
                 parameters.nod_observation_mode == "local_kinematics" and parameters.is_ego_view and
                 parameters.is_observe_distance_to_boundaries and not parameters.is_apply_mask):
@@ -49,16 +66,38 @@ class ExternalPolicy:
         if not math.isfinite(self.space_scale) or self.space_scale <= 0:
             raise ValueError("Space scale must be finite and positive")
         self.time_scale = self.space_scale * AGENTS["max_speed"] / speed_limit
+        if self.canonical_cpm:
+            if metadata.get("robot_type") == "jetauto":
+                expected_body = {"length": .302, "width": .26}
+            elif metadata.get("robot_type") == "vmas_box":
+                expected_body = {key: AGENTS[key] * self.space_scale for key in ("length", "width")}
+            else:
+                raise ValueError("Unsupported CPM deployment vehicle")
+            if (not metadata.get("actuator", {}).get("world_velocity_commands") or any(
+                    not math.isclose(metadata["vehicle"][key], expected_body[key]) for key in ("length", "width"))):
+                raise ValueError("CPM policy requires a supported vehicle footprint and the native world-velocity actuator")
         parameters.device = "cpu"
-        if parameters.scenario_type == "CPM_mixed_jetauto":
-            layout = SCENARIOS["CPM_mixed_jetauto"]
+        trained_local = parameters.scenario_type in ("CPM_mixed_jetauto", "CPM_mixed_single_lane")
+        if trained_local:
+            if self.n_agents != parameters.n_agents:
+                raise ValueError("Deployed vehicle count differs from the locally trained policy")
+            layout = SCENARIOS[parameters.scenario_type]
             expected = layout["vehicle"]
-            if (metadata.get("robot_type") != "jetauto" or
+            expected_type = "vmas_box" if parameters.scenario_type == "CPM_mixed_single_lane" else "jetauto"
+            if (metadata.get("robot_type") != expected_type or
                 not math.isclose(metadata["vehicle"]["length"] / self.space_scale, expected["length"]) or
                 not math.isclose(metadata["vehicle"]["width"] / self.space_scale, expected["width"]) or
                 not math.isclose(metadata["lane_width"] / self.space_scale, layout["lane_width"]) or
                 not math.isclose(self.time_scale, layout["time_scale"])):
-                raise ValueError("JetAuto-trained policy requires the matching jetauto_training_junction.json profile and default speed/scale")
+                raise ValueError("Locally trained policy requires its matching deployment profile and default speed/scale")
+            if parameters.scenario_type == "CPM_mixed_single_lane":
+                if (metadata.get("training_scenario") != parameters.scenario_type or
+                    metadata.get("similarity_contract") != {"space_scale": self.space_scale, "time_scale": self.time_scale} or
+                    not metadata.get("actuator", {}).get("world_velocity_commands")):
+                    raise ValueError("CPM single-lane policy requires the uniformly scaled world-velocity box profile")
+                from utilities.parse_gazebo_junction import ParseGazeboJunction
+                if json_sha256(ParseGazeboJunction(parameters.scenario_type).geometry) != geometry_hash:
+                    raise ValueError("Deployed road geometry differs from the trained single-lane map")
         else:
             parameters.scenario_type = "CPM_mixed"
         parameters.n_agents, parameters.num_vmas_envs = self.n_agents, 1
@@ -79,12 +118,26 @@ class ExternalPolicy:
         self.last_seq = None
         self.frames = 0
         routes = geometry["routes"]["intersection"]
-        self.route_indices = select_route_indices(metadata["cars"], routes, maneuver)
-        self.vehicle_routes = {car["name"]: {"route_index": index, "approach": routes[index]["approach"],
-                                           "maneuver": routes[index]["maneuver"],
+        if self.canonical_cpm:
+            self.route_indices = []
+            route_labels = []
+            for car in metadata["cars"]:
+                index = car["route_index"]
+                if car["route_group"] != "intersection" or type(index) is not int or not 0 <= index < len(routes):
+                    raise ValueError("CPM deployment currently requires intersection route assignments")
+                if maneuver != "configured":
+                    index = index // 3 * 3 + {"right": 0, "straight": 1, "left": 2}[maneuver]
+                self.route_indices.append(index)
+                route_labels.append({"approach": ("east", "north", "west", "south")[index // 6],
+                                     "maneuver": ("right", "straight", "left")[index % 3]})
+        else:
+            self.route_indices = select_route_indices(metadata["cars"], routes, maneuver)
+            route_labels = [routes[index] for index in self.route_indices]
+        self.vehicle_routes = {car["name"]: {"route_index": index, "approach": label["approach"],
+                                           "maneuver": label["maneuver"],
                                            "spawn_distance_m": car["spawn_distance"],
                                            "spawn_xy_m": [car["x"], car["y"]]}
-                               for car, index in zip(metadata["cars"], self.route_indices)}
+                               for car, index, label in zip(metadata["cars"], self.route_indices, route_labels)}
         # Keep the original normalization and feature ordering, but use actual
         # Configured footprints and local route geometry in training spatial units.
         for agent in self.scenario.world.agents:
@@ -95,7 +148,7 @@ class ExternalPolicy:
         native = self.scenario.map.parser.reference_paths_intersection[0]["center_line"]
         spacing = float(torch.linalg.vector_norm(torch.diff(native, dim=0), dim=-1).median())
         for index in self.route_indices:
-            if parameters.scenario_type == "CPM_mixed_jetauto":
+            if trained_local or self.canonical_cpm:
                 # Use exactly the trained sampling and boundary tensors,
                 # including point indices; avoid a second interpolation pass.
                 paths.append(self.scenario.map.parser.reference_paths_intersection[index])
@@ -121,17 +174,22 @@ class ExternalPolicy:
         for i, path in enumerate(paths):
             direction = path["center_line_vec_normalized"][-1]
             extension = path["center_line"][-1] + torch.arange(1, extra + 1)[:, None] * spacing * direction
-            if parameters.scenario_type == "CPM_mixed_jetauto":
+            if trained_local or self.canonical_cpm:
                 extension = self.scenario.ref_paths_map_related.point_extended_intersection[self.route_indices[i]]
             self.scenario._reset_agent_related_ref_path(0, i, path, 0, extension[None])
             refs.path_id[0, i] = self.route_indices[i]
             refs.scenario_id[0, i] = 1
         files = [data_path] + [Path(model_path) / (self.prefix + "_" + suffix + ".pth")
                                for suffix in ("policy", "nod", "safety_value")]
+        world_references = {name: ((path["center_line"].numpy() - self.model_origin) * self.space_scale).tolist()
+                            for name, path in zip(self.names, paths)}
+        if geometry.get("crop_bounds"):
+            from cpm_crop import clip_line
+            world_references = {name: clip_line(points, geometry["crop_bounds"]) for name, points in world_references.items()}
         self.manifest = {"protocol": PROTOCOL, "checkpoint": self.prefix,
                          "geometry_sha256": geometry_hash,
-                         "reference_paths_world_m": {name: (path["center_line"].numpy() * self.space_scale).tolist()
-                                                     for name, path in zip(self.names, paths)},
+                         "reference_paths_world_m": world_references,
+                         "crop_bounds": geometry.get("crop_bounds"),
                          "n_agents": self.n_agents,
                          "vehicle_model": metadata.get("robot_type"),
                          "vehicle_size_m": [metadata["vehicle"]["length"], metadata["vehicle"]["width"]],
@@ -141,19 +199,23 @@ class ExternalPolicy:
                          "training_lane_width_model_m": SCENARIOS[parameters.scenario_type]["lane_width"],
                          "scene_sha256": hashlib.sha256((ROOT / "generated/ros2/arena_metadata.json").read_bytes()).hexdigest(),
                          "checkpoint_files_sha256": {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in files},
-                         "state_source": "Gazebo ground_truth", "space_scale": self.space_scale,
+                         "state_source": state_source, "space_scale": self.space_scale,
                          "time_scale": self.time_scale, "model_dt": parameters.dt,
+                         "model_origin": self.model_origin.tolist(),
                          "dynamics": {"integration": "rk4", "drag": float(self.scenario.world._drag),
                                       "substeps": self.scenario.world._substeps,
                                       "velocity_frame": "world", "previous_action": "raw_model_action"},
-                         "boundary_semantics": "shared physical road perimeter; lane divider excluded",
+                         "boundary_semantics": ("original CPM shared lanelet boundaries" if self.canonical_cpm else
+                                                "shared physical road perimeter; lane divider excluded"),
                          "control_interval_sim_s": parameters.dt * self.time_scale,
                          "route_indices": dict(zip(self.names, self.route_indices)),
                          "vehicle_routes": self.vehicle_routes,
                          "action_reference": "virtual bicycle CG mapped to vehicle base_footprint",
                          "model_observation_dim": int(self.env.observation_spec[("agents", "observation")].shape[-1]),
                          "footprints_model_m": [metadata["vehicle"]["length"] / self.space_scale,
-                                                metadata["vehicle"]["width"] / self.space_scale]}
+                                                metadata["vehicle"]["width"] / self.space_scale],
+                         "footprint_matches_training": all(math.isclose(metadata["vehicle"][key] / self.space_scale, AGENTS[key])
+                                                            for key in ("length", "width"))}
 
     def infer(self, request):
         if request.get("protocol") != PROTOCOL or set(request["states"]) != set(self.names):
@@ -187,7 +249,8 @@ class ExternalPolicy:
             for i, (agent, state) in enumerate(zip(self.scenario.world.agents, states)):
                 x, y, heading, vx, vy, angular = state
                 c, s = math.cos(heading), math.sin(heading)
-                agent.set_pos(torch.tensor([[x, y]], dtype=torch.float32) / self.space_scale, batch_index=None)
+                agent.set_pos(torch.tensor([[x / self.space_scale + self.model_origin[0],
+                                             y / self.space_scale + self.model_origin[1]]], dtype=torch.float32), batch_index=None)
                 agent.set_rot(torch.tensor([[heading]], dtype=torch.float32), batch_index=None)
                 agent.set_vel(torch.tensor([[c * vx - s * vy, s * vx + c * vy]], dtype=torch.float32) * self.time_scale / self.space_scale, batch_index=None)
                 agent.state.ang_vel[:] = angular * self.time_scale
@@ -220,14 +283,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-path", type=Path, required=True)
     parser.add_argument("--space-scale", type=float, default=3)
-    parser.add_argument("--speed-limit", type=float, default=0.2)
+    parser.add_argument("--speed-limit", type=float, default=None, help="Defaults to the scene policy speed")
     parser.add_argument("--maneuver", choices=("configured", "straight", "left", "right"), default="configured",
                         help="Default keeps each car's configured route; other values override all cars")
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--state-source", choices=("camera", "ground_truth"), default="camera")
     args = parser.parse_args()
     metadata = json.loads((ROOT / "generated/ros2/arena_metadata.json").read_text())
     geometry = json.loads((ROOT / "generated/ros2/cpm_map.json").read_text())
-    model = ExternalPolicy(args.model_path, metadata, geometry, args.space_scale, args.speed_limit, args.maneuver)
+    model = ExternalPolicy(args.model_path, metadata, geometry, args.space_scale, args.speed_limit, args.maneuver, args.state_source)
     if args.self_test:
         request = {"protocol": PROTOCOL, "session": "self-test", "seq": 0, "stamp": 0,
                    "states": {c["name"]: [c["x"], c["y"], c["yaw"], 0, 0, 0] for c in metadata["cars"]},

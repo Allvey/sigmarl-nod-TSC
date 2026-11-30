@@ -50,6 +50,10 @@ class LocalTraffic(Node):
         self.publishers_by_car[name].publish(Twist())
 
     def set_enabled(self, request, response):
+        if request.data and self.config.get("scenario") == "CPM_mixed":
+            response.success = False
+            response.message = "Canonical CPM uses the policy bridge; the local-junction rule demo is unavailable"
+            return response
         self.enabled = request.data
         self.queue, self.owner, self.fault = [], None, None
         if request.data:

@@ -1,8 +1,42 @@
-# CPM_mixed：三倍地图＋四台 JetAuto
+# CPM_mixed：三倍完整地图与四台仿真车
 
-本可选场景为项目的完整 `CPM_mixed`，按选定比例放大 3 倍，使用
-JetAuto Orin Nano Super 4GB＋A1 配置与 ROS2 Humble。仿真在开发电脑的 Docker 中运行。
-当前默认已改为[局部双车道路口](LOCAL_JUNCTION_GAZEBO.md)。
+**当前默认已改为中央 4×4 m 裁剪区域、2.5 m 高单相机**：
+[`jetauto_cpm_camera_crop_4m_single.json`](../../deployment/gazebo/config/jetauto_cpm_camera_crop_4m_single.json)，
+详见[单相机与四角 Tag 说明](CPM_SINGLE_CAMERA_4M.md)。下文完整路网配置需显式使用
+`--config jetauto_cpm_policy.json`；原有车道/车体尺寸与速度设置继续沿用。
+
+完整路网对照配置为 `jetauto_cpm_policy.json`，从项目 `assets/maps/cpm.xml`
+生成完整 `CPM_mixed` 地图，空间放大 3 倍，使用 ROS2 Humble。道路范围 13.5×12 m，
+含边缘的场地为 15×13.5 m；单车道宽 0.45 m，四台车辆使用已校验的官方 JetAuto CAD、
+底盘/车轮碰撞几何和 A1 雷达安装位置，标称平面外廓为 0.302×0.26 m。
+桥接观测、入口采样和道路保护使用此实际外廓。原生训练车为 0.16×0.08 m，
+三倍应为 0.48×0.24 m；JetAuto 长宽比不同，因此这次车体不再与训练小车严格等比例。
+`policy_manifest.json` 中的 `footprint_matches_training=false` 明确记录这点。
+
+默认权重仍为 `checkpoints/nod_error_scale_repeat/seed5080868027432654403/02_control/reward7.38`。
+桥接直接复用训练解析器的参考线、共享边界及采样，定位按 `p_model=p_gazebo/3+[2.25,2.0]`
+恢复到原 CPM 坐标。当前 JetAuto 默认速度上限 0.5 m/s，时间尺度 6，决策间隔 0.30 秒，
+比之前 0.2 m/s / 0.75 秒的配置快 2.5 倍。原始 RK4 和 World 阻尼在桥接中执行一次；
+Gazebo 模型保持世界坐标速度。此次更换的是车体模型及碰撞几何，仍使用平面速度控制近似，
+没有增加麦克纳姆轮滚子/轮胎滑移动力学。车辆、路线进度和道路保护均已支持完整地图。
+保护检查使用全部车道条带的并集，车体边缘每 1 cm 采样；它是离散越界检查，不是连续碰撞保证。
+
+四车部署路线为：car_0 右转、car_1 直行、car_2 左转、car_3 直行。
+每次新建 Gazebo 场景、执行 `reset` 或启动 `policy` 时，都重新随机采样入口位置：
+每车在自己参考路线起点前方 0.55–1.30 m 内沿中心线出生（训练尺度约 0.18–0.43 m），
+朝向沿路线切线、初速度为零。采样检查完整车体的道路包含关系及至少 `1.2×车体对角线`
+的车间中心距离；不可行时重采样。入口和转向分配保持不变。
+对应参数位于 `vmas_cpm_mixed.json` 的 `spawn_randomization`，默认使用新随机种子，
+也可显式设置其中的 `seed` 复现初态。每次成功复位后会更新场景元数据和
+`runtime/ros2/spawn_sample.json`，策略读取相同的实际初态。
+
+独立随机复位：`bash deployment/gazebo/launch_jetauto.sh reset`。
+重开已经运行场景的 GUI 只重新连接窗口；要换初态，请使用此复位命令。
+Gazebo GUI 自带的 Reset 按钮仍按原 SDF 初态恢复，不经过这里的随机复位流程。
+不实现 VMAS 的持续随机重生循环。启动后车辆静止，用 `policy` 执行策略；
+到路线终点或风险保护触发时停车。局部路口专用的 `demo-start` 在完整 CPM 中不可用。
+若要恢复等比例方块车，显式启动 `gui --config vmas_cpm_mixed.json`。
+旧 `jetauto_cpm_mixed.json` 是单独查看官方模型的历史配置；当前模型策略应使用新的 `jetauto_cpm_policy.json`。
 
 ## 启动
 
@@ -10,10 +44,10 @@ JetAuto Orin Nano Super 4GB＋A1 配置与 ROS2 Humble。仿真在开发电脑�
 
 ```bash
 # 图形界面
-bash deployment/gazebo/launch_jetauto.sh gui --config jetauto_cpm_mixed.json
+bash deployment/gazebo/launch_jetauto.sh gui
 
 # 无图形窗口；仍通过容器内虚拟显示渲染俯拍相机
-bash deployment/gazebo/launch_jetauto.sh --config jetauto_cpm_mixed.json
+bash deployment/gazebo/launch_jetauto.sh --config jetauto_cpm_policy.json
 ```
 
 一个时间点只运行一个 `sigmarl-jetauto-humble` 容器。切换场景前先停止当前实例：
@@ -22,11 +56,26 @@ bash deployment/gazebo/launch_jetauto.sh --config jetauto_cpm_mixed.json
 bash deployment/gazebo/launch_jetauto.sh stop
 
 # 显式选择完整 CPM_mixed
-bash deployment/gazebo/launch_jetauto.sh gui --config jetauto_cpm_mixed.json
+bash deployment/gazebo/launch_jetauto.sh gui --config jetauto_cpm_policy.json
 
 # 原来的两车简单交叉口
 bash deployment/gazebo/launch_jetauto.sh gui --config jetauto_a1.json
 ```
+
+另一个终端运行旧策略（默认 reward7.38），每次会复位车辆：
+
+```bash
+bash deployment/gazebo/launch_jetauto.sh policy --duration 60
+```
+
+速度上限由当前场景的 `policy.speed_limit` 决定；JetAuto 默认 0.5 m/s，
+其他旧场景默认仍为 0.2 m/s。可用 `policy --speed-limit 0.3 --duration 60` 临时降低，
+时间尺度与决策周期随之自动调整。上限不是固定巡航速度：Actor 决定动作，训练动力学包含
+`drag=0.25`；满速度直行指令的阻尼稳态约为上限的 80%（此处约 0.4 m/s）。
+更新车辆速度/角速度上限后需重启 Gazebo，使插件与元数据一致；仅修改命令行不能突破旧插件限制。
+
+2026-11-30 已完成 10 秒真实 Gazebo 控制检查：4 车、14 次决策、无故障，超时结束并确认停车。
+此检查仅验证短时执行链路，不代表完整路线通行或碰撞率评估。
 
 控制、检查和复位自动读取运行场景的元数据，无需再指定配置：
 

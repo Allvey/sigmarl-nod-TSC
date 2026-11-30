@@ -8,6 +8,22 @@ import json
 from pathlib import Path
 
 SCENARIOS = {
+    "CPM_mixed_single_lane": {
+        "n_agents": 3,
+        "name": "CPM single lane per direction",
+        "deployment_profile": "deployment/gazebo/config/cpm_single_lane_scaled.json",
+        "space_scale": 3.0, "time_scale": 15.0,
+        "reference_spacing_model": 0.0863,
+        "x_dim_min": -1.8, "x_dim_max": 1.8,
+        "y_dim_min": -1.8, "y_dim_max": 1.8,
+        "world_x_dim": 3.6, "world_y_dim": 3.6,
+        "render_origin": [0.0, 0.0],
+        "viewer_size": [900, 900], "viewer_zoom": 1.05, "compact_hud": True,
+        "lane_width": 0.18, "lane_collision_margin": 0.0,
+        "road_collision_mode": "road_edges",
+        "vehicle": {"length": 0.16, "width": 0.08, "l_f": 0.08, "l_r": 0.08,
+                    "max_speed": 1.0, "max_steering": 35},
+    },
     "CPM_mixed_jetauto": {
         "n_agents": 3,
         "name": "Gazebo local junction / JetAuto",

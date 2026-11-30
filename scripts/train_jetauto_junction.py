@@ -69,11 +69,14 @@ def main():
     from utilities.parse_gazebo_junction import ParseGazeboJunction
     from utilities.jetauto_reward import reward_contract
     from utilities.vehicle_collision import COLLISION_VERSION
+    from utilities.constants import SCENARIOS
     from deployment.gazebo.policy_contract import json_sha256
     torch.set_num_threads(args.threads)
     parameters = Parameters.from_json(args.config or ROOT / "configs/current/config_jetauto_junction_scratch.json")
-    if parameters.scenario_type != "CPM_mixed_jetauto":
-        parser.error("This launcher requires the JetAuto junction scene")
+    if parameters.scenario_type not in ("CPM_mixed_jetauto", "CPM_mixed_single_lane"):
+        parser.error("This launcher requires a supported local junction scene")
+    if parameters.scenario_type == "CPM_mixed_single_lane" and args.reward_version != "cpm_original":
+        parser.error("The CPM single-lane scene uses the original CPM reward")
     parameters.jetauto_reward_version = args.reward_version
     if args.seed is not None:
         parameters.seed = args.seed
@@ -94,7 +97,8 @@ def main():
         parameters.nod_sequence_length = 8
         parameters.nod_counterfactual_horizon = 2
     kind = "smoke" if args.smoke else "scratch"
-    output = args.output or ROOT / "outputs/current/jetauto_junction" / kind / datetime.now().strftime("%Y%m%d_%H%M%S")
+    group = "cpm_single_lane" if parameters.scenario_type == "CPM_mixed_single_lane" else "jetauto_junction"
+    output = args.output or ROOT / "outputs/current" / group / kind / datetime.now().strftime("%Y%m%d_%H%M%S")
     output.mkdir(parents=True, exist_ok=True)
     if list(output.glob("*_policy.pth")):
         parser.error("Output already contains weights; choose a fresh --output directory")
@@ -102,18 +106,29 @@ def main():
     os.environ.setdefault("WANDB_MODE", "offline")
     if args.smoke:
         os.environ["WANDB_MODE"] = "disabled"
-    source = ParseGazeboJunction()
+    source = ParseGazeboJunction(parameters.scenario_type)
+    layout = SCENARIOS[parameters.scenario_type]
+    space, temporal = layout["space_scale"], layout["time_scale"]
     contract = {"scenario_type": parameters.scenario_type, "smoke_only": args.smoke,
                 "reward_version": args.reward_version, "reward_contract": reward_contract(args.reward_version),
                 "vehicle_collision_version": COLLISION_VERSION,
-                "space_scale": 3., "time_scale": 15., "vehicle_size_physical_m": [.302, .26],
-                "vehicle_size_model_m": [.302/3, .26/3], "lane_width_physical_m": source.config["lane_width"],
+                "space_scale": space, "time_scale": temporal,
+                "vehicle_size_physical_m": [source.config["vehicle"][key] for key in ("length", "width")],
+                "vehicle_size_model_m": [layout["vehicle"][key] for key in ("length", "width")],
+                "lane_width_physical_m": source.config["lane_width"],
                 "physical_vehicle_parameters": source.config["vehicle"],
                 "sampling": "CPM_mixed: random route, point index [6, N//2), random speed, 1.2*body-diagonal separation, exit respawn",
                 "geometry_sha256": json_sha256(source.geometry), "resolved_deployment_profile": source.config,
-                "actuator_integration_physical_s": .05, "curb_tolerance_physical_m": .025}
+                "actuator_integration_physical_s": .05,
+                "curb_tolerance_physical_m": layout["lane_collision_margin"] * space,
+                "dynamics": "native_rk4_world_drag_0.25" if group == "cpm_single_lane" else "gazebo_planar_actuator"}
+    contract["policy_numerics"] = {"actor_loc_limit": parameters.actor_loc_limit,
+                                  "actor_scale_min": parameters.actor_scale_min,
+                                  "ppo_target_kl": parameters.ppo_target_kl}
     (output / "scene_contract.json").write_text(json.dumps(contract, indent=2) + "\n")
     print("Training output: " + str(output.resolve()), flush=True)
+    print(f"PPO numerics: loc_limit={parameters.actor_loc_limit}, scale_min={parameters.actor_scale_min}, "
+          f"scratch_target_kl={parameters.ppo_target_kl}, finetune_target_kl={parameters.safety_finetune_target_kl}", flush=True)
     env = None
     try:
         env, *_ = mappo_cavs(parameters)

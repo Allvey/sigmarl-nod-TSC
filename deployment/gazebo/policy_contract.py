@@ -60,6 +60,16 @@ def body_twist(world_velocity, heading):
     return [c * vx + s * vy, -s * vx + c * vy, wz]
 
 
+def resolve_speed_limit(requested, metadata):
+    """Use the active scene's policy speed, within its loaded actuator limit."""
+    value = metadata.get("policy", {}).get("speed_limit", .2) if requested is None else requested
+    if not math.isfinite(value) or not 0 < value <= .5:
+        raise ValueError("Policy speed limit must be in (0, 0.5] m/s")
+    if value > metadata["vehicle"]["max_speed"] + 1e-9:
+        raise ValueError("Requested speed exceeds the loaded Gazebo actuator limit; restart with the updated profile")
+    return float(value)
+
+
 def native_world_velocity(speed, steering, state, space_scale, time_scale,
                           model_dt, drag, limits, speed_limit, lf=0.08, lr=0.08):
     """One collision-free VMAS RK4 + World integration update, in physical units.

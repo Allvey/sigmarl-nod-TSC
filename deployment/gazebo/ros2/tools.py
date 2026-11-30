@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import sys
 import time
@@ -16,10 +17,13 @@ from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import CameraInfo, Image, LaserScan
 from std_srvs.srv import Empty, SetBool
+from gazebo_msgs.srv import SetEntityState
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tag_detection import detect_tags
+from configuration import load_config
+from policy_contract import atomic_json
 
 
 def yaw(odometry):
@@ -36,9 +40,15 @@ class Arena(Node):
         super().__init__("sigmarl_jetauto_tools")
         self.config = json.loads((ROOT / "generated/ros2/arena_metadata.json").read_text())
         self.image = self.info = None
+        self.images, self.infos = {}, {}
+        self.camera_definitions = self.config.get("camera_definitions", [dict(self.config["camera"], name="overhead_camera", frame="overhead_camera_optical")])
         self.states, self.scans = {}, {}
         self.create_subscription(Image, "/overhead_camera/image_raw", self.on_image, qos_profile_sensor_data)
         self.create_subscription(CameraInfo, "/overhead_camera/camera_info", self.on_info, qos_profile_sensor_data)
+        for camera in self.camera_definitions[1:]:
+            name = camera["name"]
+            self.create_subscription(Image, f"/{name}/image_raw", lambda m, n=name: self.images.update({n: m}), qos_profile_sensor_data)
+            self.create_subscription(CameraInfo, f"/{name}/camera_info", lambda m, n=name: self.infos.update({n: m}), qos_profile_sensor_data)
         self.publishers_by_car = {}
         interfaces = self.config["interfaces"]
         for definition in self.config["cars"]:
@@ -49,9 +59,11 @@ class Arena(Node):
 
     def on_image(self, message):
         self.image = message
+        self.images["overhead_camera"] = message
 
     def on_info(self, message):
         self.info = message
+        self.infos["overhead_camera"] = message
 
     def until(self, predicate, timeout=60):
         deadline = time.monotonic() + timeout
@@ -61,11 +73,24 @@ class Arena(Node):
             rclpy.spin_once(self, timeout_sec=0.05)
 
     def check(self):
-        self.until(lambda: self.image is not None and self.info is not None and
+        self.until(lambda: len(self.images) == len(self.camera_definitions) and len(self.infos) == len(self.camera_definitions) and
                    len(self.scans) == len(self.config["cars"]) and len(self.states) == len(self.config["cars"]))
+        views = []
+        for camera in self.camera_definitions:
+            views.append(self.check_camera(camera))
+        expected = {t["id"] for t in self.config["ground_tags"]} | {c["tag_id"] for c in self.config["cars"]}
+        detected = set().union(*(set(v["detected_ids"]) for v in views))
+        result = dict(views[0], camera_views=views, detected_ids=sorted(detected), missing_ids=sorted(expected - detected))
+        print(json.dumps(result, indent=2))
+        (ROOT / "runtime/ros2/scene_check.json").write_text(json.dumps(result, indent=2) + "\n")
+        if expected - detected:
+            raise RuntimeError("Some tags are not covered by any camera; inspect the per-camera previews")
+        return result
+
+    def check_camera(self, camera):
         metadata = self.config
         expected = {t["id"] for t in metadata["ground_tags"]} | {c["tag_id"] for c in metadata["cars"]}
-        source = self.image
+        source, info = self.images[camera["name"]], self.infos[camera["name"]]
         if source.encoding not in ("rgb8", "bgr8"):
             raise RuntimeError(f"Unexpected image encoding: {source.encoding}")
         image = np.frombuffer(source.data, np.uint8).reshape(source.height, source.step)
@@ -76,29 +101,26 @@ class Arena(Node):
         detected = set() if ids is None else set(ids.flatten().tolist())
         if ids is not None:
             cv2.aruco.drawDetectedMarkers(image, corners, ids)
-        output = ROOT / "runtime/ros2/camera_tags.png"
+        filename = "camera_tags.png" if camera["name"] == "overhead_camera" else "camera_tags_" + camera["name"] + ".png"
+        output = ROOT / "runtime/ros2" / filename
         if not cv2.imwrite(str(output), image):
             raise RuntimeError("Could not save camera preview")
-        if source.header.frame_id != "overhead_camera_optical" or self.info.header.frame_id != source.header.frame_id:
+        if source.header.frame_id != camera["frame"] or info.header.frame_id != source.header.frame_id:
             raise RuntimeError("Incorrect camera optical frame")
-        if (source.width, source.height) != (self.info.width, self.info.height):
+        if (source.width, source.height) != (info.width, info.height):
             raise RuntimeError("Camera intrinsics and image dimensions disagree")
-        expected_focal = source.width / (2 * math.tan(metadata["camera"]["horizontal_fov"] / 2))
-        if not np.isfinite(self.info.k).all() or abs(self.info.k[0] - expected_focal) > 1:
+        expected_focal = source.width / (2 * math.tan(camera["horizontal_fov"] / 2))
+        if not np.isfinite(info.k).all() or abs(info.k[0] - expected_focal) > 1:
             raise RuntimeError("Camera focal length disagrees with configured field of view")
-        result = {"scenario": metadata.get("scenario", "intersection"), "vehicles": sorted(self.states),
+        result = {"scenario": metadata.get("scenario", "intersection"), "vehicles": sorted(self.states), "camera": camera["name"],
                   "preview": str(output), "resolution": [source.width, source.height],
                   "detected_ids": sorted(detected), "missing_ids": sorted(expected - detected),
                   "lidars": {name: {"frame": msg.header.frame_id, "samples": len(msg.ranges),
                                     "range_min": msg.range_min, "range_max": msg.range_max}
                              for name, msg in self.scans.items()}}
-        print(json.dumps(result, indent=2))
-        if expected - detected:
-            raise RuntimeError("Not all configured tags are visible; inspect the preview")
         for car, scan in self.scans.items():
             if scan.header.frame_id != car + "/lidar_frame" or len(scan.ranges) != metadata["lidar"]["samples"]:
                 raise RuntimeError("A1 scan frame or sample count is incorrect")
-        (ROOT / "runtime/ros2/scene_check.json").write_text(json.dumps(result, indent=2) + "\n")
         return result
 
     def command(self, car, x=0, y=0, angular=0):
@@ -195,6 +217,70 @@ class Arena(Node):
                 self.command(car)
                 rclpy.spin_once(self, timeout_sec=0.05)
 
+    def reset(self):
+        config = dict(self.config)
+        # Read just the spawn option from the active profile, so changes take
+        # effect in an already running world without replacing its geometry.
+        profile_path = os.environ.get("SIGMARL_ARENA_CONFIG")
+        if profile_path:
+            profile = load_config(Path(profile_path))
+            if profile.get("scenario") == config.get("scenario") and "spawn_randomization" in profile:
+                config["spawn_randomization"] = profile["spawn_randomization"]
+        randomize = config.get("spawn_randomization", {}).get("enabled", False)
+        if randomize:
+            from cpm_spawns import sample_spawns
+            geometry = json.loads((ROOT / "generated/ros2/cpm_map.json").read_text())
+            config = sample_spawns(config, geometry)
+            client = self.create_client(SetEntityState, "/gazebo/set_entity_state")
+            if not client.wait_for_service(timeout_sec=10):
+                raise RuntimeError("Gazebo set_entity_state service is unavailable")
+            self.until(lambda: len(self.states) == len(config["cars"]))
+            # Move every body to a distinct holding position first. Otherwise
+            # an old pose can overlap another car's new pose during the reset.
+            for parking in (True, False):
+                for index, car in enumerate(config["cars"]):
+                    req = SetEntityState.Request()
+                    req.state.name, req.state.reference_frame = car["name"], "world"
+                    req.state.pose.position.x = 30. + 2 * index if parking else car["x"]
+                    req.state.pose.position.y = 30. if parking else car["y"]
+                    req.state.pose.position.z = 0.002
+                    angle = 0. if parking else car["yaw"]
+                    req.state.pose.orientation.z, req.state.pose.orientation.w = math.sin(angle / 2), math.cos(angle / 2)
+                    future = client.call_async(req)
+                    self.until(future.done, timeout=10)
+                    if not future.result().success:
+                        raise RuntimeError("Failed to reset " + car["name"])
+            # Clear cached odometry so verification uses fresh measurements.
+            self.states.clear()
+            self.until(lambda: all(c["name"] in self.states and
+                       math.hypot(self.states[c["name"]].pose.pose.position.x - c["x"],
+                                  self.states[c["name"]].pose.pose.position.y - c["y"]) < .01 and
+                       abs(math.atan2(math.sin(yaw(self.states[c["name"]]) - c["yaw"]),
+                                      math.cos(yaw(self.states[c["name"]]) - c["yaw"]))) < .01 and
+                       math.hypot(self.states[c["name"]].twist.twist.linear.x,
+                                  self.states[c["name"]].twist.twist.linear.y) < .01
+                       for c in config["cars"]))
+            atomic_json(ROOT / "generated/ros2/arena_metadata.json", config)
+            self.config = config
+            atomic_json(ROOT / "runtime/ros2/spawn_sample.json", {
+                "sample": config["spawn_sample"], "verified": True,
+                "cars": [{k: c[k] for k in ("name", "route_index", "spawn_distance", "x", "y", "yaw")}
+                         for c in config["cars"]]})
+            print("Random entrance spawns verified: " + ", ".join(
+                c["name"] + "=" + format(c["spawn_distance"], ".2f") + "m" for c in config["cars"]))
+        else:
+            client = self.create_client(Empty, "/reset_simulation")
+            if not client.wait_for_service(timeout_sec=10):
+                raise RuntimeError("Gazebo reset_simulation service is unavailable")
+            future = client.call_async(Empty.Request())
+            self.until(future.done, timeout=10)
+            future.result()
+            self.until(lambda: all(c["name"] in self.states and
+                       math.hypot(self.states[c["name"]].pose.pose.position.x - c["x"],
+                                  self.states[c["name"]].pose.pose.position.y - c["y"]) < .01
+                       for c in config["cars"]))
+            print("JetAuto arena reset to initial positions")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -222,18 +308,7 @@ def main():
         elif args.action in ("demo-start", "demo-stop"):
             node.set_demo(args.action == "demo-start")
         elif args.action == "reset":
-            client = node.create_client(Empty, "/reset_simulation")
-            if not client.wait_for_service(timeout_sec=10):
-                raise RuntimeError("Gazebo reset_simulation service is unavailable")
-            future = client.call_async(Empty.Request())
-            node.until(future.done, timeout=10)
-            future.result()
-            initial = node.config["cars"]
-            node.until(lambda: all(car["name"] in node.states and
-                       math.hypot(node.states[car["name"]].pose.pose.position.x - car["x"],
-                                  node.states[car["name"]].pose.pose.position.y - car["y"]) < 0.01
-                       for car in initial))
-            print("JetAuto arena reset to initial positions")
+            node.reset()
         elif args.action == "check":
             node.check()
         elif args.action == "test":

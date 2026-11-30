@@ -23,7 +23,7 @@ class MapManager:
 
     def _parse_map_file(self):
         # Get map data
-        if self._scenario_type == "CPM_mixed_jetauto":
+        if self._scenario_type in ("CPM_mixed_jetauto", "CPM_mixed_single_lane"):
             from utilities.parse_gazebo_junction import ParseGazeboJunction
             map_parser = ParseGazeboJunction(scenario_type=self._scenario_type, device=self._device)
         elif "CPM" in self._scenario_type:

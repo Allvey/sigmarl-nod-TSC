@@ -1,0 +1,292 @@
+<?xml version="1.0" encoding="utf-8"?>
+<sdf version="1.6">
+  <model name="OS05A10_5MP_USB_Camera_A">
+    <static>true</static>
+    <link name="camera_body">
+      <visual name="pcb_25mm">
+        <pose>-0.017 0 0 0 0 0</pose>
+        <geometry>
+          <box>
+            <size>0.0016 0.025 0.025</size>
+          </box>
+        </geometry>
+        <material>
+          <ambient>0.04 0.32 0.13 1</ambient>
+          <diffuse>0.04 0.32 0.13 1</diffuse>
+        </material>
+        <cast_shadows>false</cast_shadows>
+      </visual>
+      <visual name="lens_holder">
+        <pose>-0.0135 0 0 0 0 0</pose>
+        <geometry>
+          <box>
+            <size>0.005 0.016 0.016</size>
+          </box>
+        </geometry>
+        <material>
+          <ambient>0.035 0.035 0.04 1</ambient>
+          <diffuse>0.035 0.035 0.04 1</diffuse>
+        </material>
+        <cast_shadows>false</cast_shadows>
+      </visual>
+      <visual name="lens_barrel_14mm">
+        <pose>-0.006 0 0 0 1.5707963267948966 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.007</radius>
+            <length>0.012</length>
+          </cylinder>
+        </geometry>
+        <material>
+          <ambient>0.035 0.035 0.04 1</ambient>
+          <diffuse>0.035 0.035 0.04 1</diffuse>
+        </material>
+        <cast_shadows>false</cast_shadows>
+      </visual>
+      <visual name="lens_front_rim">
+        <pose>-0.00025 0 0 0 1.5707963267948966 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.0065</radius>
+            <length>0.0005</length>
+          </cylinder>
+        </geometry>
+        <material>
+          <ambient>0.13 0.13 0.14 1</ambient>
+          <diffuse>0.13 0.13 0.14 1</diffuse>
+        </material>
+        <cast_shadows>false</cast_shadows>
+      </visual>
+      <visual name="lens_glass">
+        <pose>-8e-05 0 0 0 1.5707963267948966 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.0046</radius>
+            <length>0.0001</length>
+          </cylinder>
+        </geometry>
+        <material>
+          <ambient>0.035 0.09 0.16 1</ambient>
+          <diffuse>0.035 0.09 0.16 1</diffuse>
+        </material>
+        <cast_shadows>false</cast_shadows>
+      </visual>
+      <visual name="rear_processor">
+        <pose>-0.019 0 0 0 0 0</pose>
+        <geometry>
+          <box>
+            <size>0.002 0.01 0.009</size>
+          </box>
+        </geometry>
+        <material>
+          <ambient>0.035 0.035 0.04 1</ambient>
+          <diffuse>0.035 0.035 0.04 1</diffuse>
+        </material>
+        <cast_shadows>false</cast_shadows>
+      </visual>
+      <visual name="usb_type_c_shell">
+        <pose>-0.01995 0 0.008 0 0 0</pose>
+        <geometry>
+          <box>
+            <size>0.0043 0.009 0.0034</size>
+          </box>
+        </geometry>
+        <material>
+          <ambient>0.65 0.67 0.7 1</ambient>
+          <diffuse>0.65 0.67 0.7 1</diffuse>
+        </material>
+        <cast_shadows>false</cast_shadows>
+      </visual>
+      <visual name="usb_type_c_opening">
+        <pose>-0.02205 0 0.008 0 0 0</pose>
+        <geometry>
+          <box>
+            <size>0.0001 0.007 0.0018</size>
+          </box>
+        </geometry>
+        <material>
+          <ambient>0.035 0.035 0.04 1</ambient>
+          <diffuse>0.035 0.035 0.04 1</diffuse>
+        </material>
+        <cast_shadows>false</cast_shadows>
+      </visual>
+      <visual name="sh1_0_4pin_socket">
+        <pose>-0.0193 0 -0.008 0 0 0</pose>
+        <geometry>
+          <box>
+            <size>0.003 0.007 0.004</size>
+          </box>
+        </geometry>
+        <material>
+          <ambient>0.85 0.83 0.75 1</ambient>
+          <diffuse>0.85 0.83 0.75 1</diffuse>
+        </material>
+        <cast_shadows>false</cast_shadows>
+      </visual>
+      <visual name="connector_contact_0">
+        <pose>-0.02085 -0.0015 -0.008 0 0 0</pose>
+        <geometry>
+          <box>
+            <size>0.0002 0.0004 0.0014</size>
+          </box>
+        </geometry>
+        <material>
+          <ambient>0.7 0.53 0.18 1</ambient>
+          <diffuse>0.7 0.53 0.18 1</diffuse>
+        </material>
+        <cast_shadows>false</cast_shadows>
+      </visual>
+      <visual name="connector_contact_1">
+        <pose>-0.02085 -0.0005 -0.008 0 0 0</pose>
+        <geometry>
+          <box>
+            <size>0.0002 0.0004 0.0014</size>
+          </box>
+        </geometry>
+        <material>
+          <ambient>0.7 0.53 0.18 1</ambient>
+          <diffuse>0.7 0.53 0.18 1</diffuse>
+        </material>
+        <cast_shadows>false</cast_shadows>
+      </visual>
+      <visual name="connector_contact_2">
+        <pose>-0.02085 0.0005 -0.008 0 0 0</pose>
+        <geometry>
+          <box>
+            <size>0.0002 0.0004 0.0014</size>
+          </box>
+        </geometry>
+        <material>
+          <ambient>0.7 0.53 0.18 1</ambient>
+          <diffuse>0.7 0.53 0.18 1</diffuse>
+        </material>
+        <cast_shadows>false</cast_shadows>
+      </visual>
+      <visual name="connector_contact_3">
+        <pose>-0.02085 0.0015 -0.008 0 0 0</pose>
+        <geometry>
+          <box>
+            <size>0.0002 0.0004 0.0014</size>
+          </box>
+        </geometry>
+        <material>
+          <ambient>0.7 0.53 0.18 1</ambient>
+          <diffuse>0.7 0.53 0.18 1</diffuse>
+        </material>
+        <cast_shadows>false</cast_shadows>
+      </visual>
+      <visual name="mounting_pad_-0.0105_-0.0105">
+        <pose>-0.01615 -0.0105 -0.0105 0 1.5707963267948966 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.0018</radius>
+            <length>0.0001</length>
+          </cylinder>
+        </geometry>
+        <material>
+          <ambient>0.7 0.53 0.18 1</ambient>
+          <diffuse>0.7 0.53 0.18 1</diffuse>
+        </material>
+        <cast_shadows>false</cast_shadows>
+      </visual>
+      <visual name="mounting_hole_-0.0105_-0.0105">
+        <pose>-0.01608 -0.0105 -0.0105 0 1.5707963267948966 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.001</radius>
+            <length>0.00012</length>
+          </cylinder>
+        </geometry>
+        <material>
+          <ambient>0.035 0.035 0.04 1</ambient>
+          <diffuse>0.035 0.035 0.04 1</diffuse>
+        </material>
+        <cast_shadows>false</cast_shadows>
+      </visual>
+      <visual name="mounting_pad_-0.0105_0.0105">
+        <pose>-0.01615 -0.0105 0.0105 0 1.5707963267948966 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.0018</radius>
+            <length>0.0001</length>
+          </cylinder>
+        </geometry>
+        <material>
+          <ambient>0.7 0.53 0.18 1</ambient>
+          <diffuse>0.7 0.53 0.18 1</diffuse>
+        </material>
+        <cast_shadows>false</cast_shadows>
+      </visual>
+      <visual name="mounting_hole_-0.0105_0.0105">
+        <pose>-0.01608 -0.0105 0.0105 0 1.5707963267948966 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.001</radius>
+            <length>0.00012</length>
+          </cylinder>
+        </geometry>
+        <material>
+          <ambient>0.035 0.035 0.04 1</ambient>
+          <diffuse>0.035 0.035 0.04 1</diffuse>
+        </material>
+        <cast_shadows>false</cast_shadows>
+      </visual>
+      <visual name="mounting_pad_0.0105_-0.0105">
+        <pose>-0.01615 0.0105 -0.0105 0 1.5707963267948966 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.0018</radius>
+            <length>0.0001</length>
+          </cylinder>
+        </geometry>
+        <material>
+          <ambient>0.7 0.53 0.18 1</ambient>
+          <diffuse>0.7 0.53 0.18 1</diffuse>
+        </material>
+        <cast_shadows>false</cast_shadows>
+      </visual>
+      <visual name="mounting_hole_0.0105_-0.0105">
+        <pose>-0.01608 0.0105 -0.0105 0 1.5707963267948966 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.001</radius>
+            <length>0.00012</length>
+          </cylinder>
+        </geometry>
+        <material>
+          <ambient>0.035 0.035 0.04 1</ambient>
+          <diffuse>0.035 0.035 0.04 1</diffuse>
+        </material>
+        <cast_shadows>false</cast_shadows>
+      </visual>
+      <visual name="mounting_pad_0.0105_0.0105">
+        <pose>-0.01615 0.0105 0.0105 0 1.5707963267948966 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.0018</radius>
+            <length>0.0001</length>
+          </cylinder>
+        </geometry>
+        <material>
+          <ambient>0.7 0.53 0.18 1</ambient>
+          <diffuse>0.7 0.53 0.18 1</diffuse>
+        </material>
+        <cast_shadows>false</cast_shadows>
+      </visual>
+      <visual name="mounting_hole_0.0105_0.0105">
+        <pose>-0.01608 0.0105 0.0105 0 1.5707963267948966 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.001</radius>
+            <length>0.00012</length>
+          </cylinder>
+        </geometry>
+        <material>
+          <ambient>0.035 0.035 0.04 1</ambient>
+          <diffuse>0.035 0.035 0.04 1</diffuse>
+        </material>
+        <cast_shadows>false</cast_shadows>
+      </visual>
+    </link>
+  </model>
+</sdf>

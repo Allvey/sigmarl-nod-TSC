@@ -1,0 +1,4 @@
+{
+  "extends": "cpm_single_lane_native.json",
+  "similarity": {"space": 3.0, "time": 15.0}
+}

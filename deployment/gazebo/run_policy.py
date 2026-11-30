@@ -9,6 +9,7 @@ import shutil
 import signal
 import subprocess
 import time
+from policy_contract import resolve_speed_limit
 
 ROOT = Path(__file__).resolve().parent
 PROJECT = ROOT.parents[1]
@@ -51,13 +52,15 @@ def main():
     parser.add_argument("--python", default=os.environ.get("SIGMARL_POLICY_PYTHON"))
     parser.add_argument("--duration", type=float, default=60)
     parser.add_argument("--space-scale", type=float, default=3)
-    parser.add_argument("--speed-limit", type=float, default=0.2)
+    parser.add_argument("--speed-limit", type=float, default=None, help="m/s; defaults to the active scene's policy speed")
     parser.add_argument("--maneuver", choices=("configured", "straight", "left", "right"), default="configured",
                         help="Default follows each car's configured route; other values override all cars")
     parser.add_argument("--cars", nargs="+")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--state-source", choices=("camera", "ground_truth"), default="camera",
+                        help="Camera-derived state by default; ground_truth is an explicit diagnostic mode")
     args = parser.parse_args()
-    if not (0 < args.duration <= 600 and 0 < args.speed_limit <= 0.3 and args.space_scale > 0):
+    if not (0 < args.duration <= 600 and args.space_scale > 0) or (args.speed_limit is not None and not 0 < args.speed_limit <= .5):
         parser.error("Invalid duration, speed limit or scale")
     if not args.model_path.is_absolute():
         args.model_path = PROJECT / args.model_path
@@ -75,30 +78,40 @@ def main():
         parser.error("A policy run is already active; use policy-stop first")
     require_running_gazebo()
     metadata = json.loads((ROOT / "generated/ros2/arena_metadata.json").read_text())
-    if metadata.get("scenario") != "CPM_mixed_local_2lane":
-        parser.error("The running scene must use jetauto_local_junction.json")
+    try:
+        args.speed_limit = resolve_speed_limit(args.speed_limit, metadata)
+    except ValueError as error:
+        parser.error(str(error))
+    if metadata.get("scenario") not in ("CPM_mixed_local_2lane", "CPM_mixed"):
+        parser.error("The running scene must use a supported CPM deployment profile")
     if args.cars and not set(args.cars) <= {c["name"] for c in metadata["cars"]}:
         parser.error("Unknown car name")
     subprocess.run(["bash", str(ROOT / "launch_jetauto.sh"), "reset"], check=True, cwd=PROJECT, timeout=90)
+    metadata = json.loads((ROOT / "generated/ros2/arena_metadata.json").read_text())
     manifest = runtime / "policy_manifest.json"
     manifest.unlink(missing_ok=True)
-    worker = endpoint = None
+    worker = endpoint = vision = None
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
-    with (runtime / "policy_worker.log").open("w") as worker_log, (runtime / "policy_bridge.log").open("w") as bridge_log:
+    with (runtime / "policy_worker.log").open("w") as worker_log, (runtime / "policy_bridge.log").open("w") as bridge_log, (runtime / "camera_localization.log").open("w") as vision_log:
         try:
+            if args.state_source == "camera":
+                vision = subprocess.Popen(["docker", "exec", CONTAINER, "/bin/bash", "/workspace/ros2/run.sh", "vision",
+                                           "--max-wall", str(args.duration*5+120)], stdout=vision_log, stderr=subprocess.STDOUT)
             worker = subprocess.Popen([args.python, "-u", str(ROOT / "policy_worker.py"), "--model-path", str(args.model_path),
                                        "--space-scale", str(args.space_scale), "--speed-limit", str(args.speed_limit),
-                                       "--maneuver", args.maneuver], cwd=PROJECT, stdout=worker_log, stderr=subprocess.STDOUT)
+                                       "--maneuver", args.maneuver, "--state-source", args.state_source], cwd=PROJECT, stdout=worker_log, stderr=subprocess.STDOUT)
             deadline = time.monotonic() + 45
             while not manifest.is_file() or not (runtime / "policy.sock").exists():
                 if worker.poll() is not None or time.monotonic() > deadline:
                     raise RuntimeError("Inference startup failed; see " + str(runtime / "policy_worker.log"))
+                if vision is not None and vision.poll() is not None:
+                    raise RuntimeError("Camera localization startup failed; see " + str(runtime / "camera_localization.log"))
                 time.sleep(0.1)
             contract = json.loads(manifest.read_text())
             if metadata["map"].get("show_policy_references", False):
                 subprocess.run(["docker", "exec", CONTAINER, "/bin/bash", "/workspace/ros2/run.sh", "references"],
                                check=True, timeout=35)
-            print(f"Policy {contract['checkpoint']}: {args.maneuver}; measured Gazebo states; "
+            print(f"Policy {contract['checkpoint']}: {args.maneuver}; state source={args.state_source}; "
                   f"spatial scale={args.space_scale}, time scale={contract['time_scale']}; dry-run={args.dry_run}", flush=True)
             print("Routes: " + ", ".join(name + "=" + route["maneuver"]
                                            for name, route in contract["vehicle_routes"].items()), flush=True)
@@ -106,7 +119,7 @@ def main():
                   f"lane width={contract['lane_width_m']} m "
                   f"({contract['lane_width_model_m']} model m; trained at {contract['training_lane_width_model_m']})", flush=True)
             command = ["docker", "exec", CONTAINER, "/bin/bash", "/workspace/ros2/run.sh", "policy",
-                       "--duration", str(args.duration), "--speed-limit", str(args.speed_limit)]
+                       "--duration", str(args.duration), "--speed-limit", str(args.speed_limit), "--state-source", args.state_source]
             if args.dry_run:
                 command.append("--dry-run")
             if args.cars:
@@ -129,6 +142,12 @@ def main():
                     subprocess.run(["bash", str(ROOT / "launch_jetauto.sh"), "policy-stop"], cwd=PROJECT, timeout=6, check=False)
                 except subprocess.TimeoutExpired:
                     pass
+            if endpoint and endpoint.poll() is None:
+                try:
+                    endpoint.wait(timeout=12)
+                except subprocess.TimeoutExpired:
+                    endpoint.terminate()
+                    endpoint.wait(timeout=3)
             if worker and worker.poll() is None:
                 worker.terminate()
                 try:
@@ -136,12 +155,14 @@ def main():
                 except subprocess.TimeoutExpired:
                     worker.kill()
                     worker.wait()
-            if endpoint and endpoint.poll() is None:
+            if vision and vision.poll() is None:
+                subprocess.run(["docker", "exec", CONTAINER, "/bin/bash", "/workspace/ros2/run.sh", "vision", "--stop"],
+                               timeout=10, check=False)
                 try:
-                    endpoint.wait(timeout=3)
+                    vision.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    endpoint.terminate()
-                    endpoint.wait(timeout=3)
+                    vision.terminate()
+                    vision.wait(timeout=3)
             (runtime / "policy.sock").unlink(missing_ok=True)
 
 

@@ -28,6 +28,7 @@ class JetAutoROS2 : public ModelPlugin {
     acceleration_ = sdf->Get<double>("max_acceleration");
     angular_acceleration_ = sdf->Get<double>("max_yaw_acceleration");
     timeout_ = sdf->Get<double>("command_timeout");
+    world_commands_ = sdf->HasElement("world_velocity_commands") && sdf->Get<bool>("world_velocity_commands");
     subscription_ = node_->create_subscription<geometry_msgs::msg::Twist>(
         command_topic, rclcpp::QoS(1),
         [this](geometry_msgs::msg::Twist::SharedPtr command) {
@@ -67,14 +68,21 @@ class JetAutoROS2 : public ModelPlugin {
       std::lock_guard<std::mutex> lock(mutex_);
       if (!have_command_ || std::chrono::duration<double>(Clock::now() - received_).count() > timeout_)
         target_x_ = target_y_ = target_w_ = 0;
-      x_ += Limit(target_x_ - x_, acceleration_ * dt);
-      y_ += Limit(target_y_ - y_, acceleration_ * dt);
-      w_ += Limit(target_w_ - w_, angular_acceleration_ * dt);
+      if (world_commands_) {
+        // Native VMAS already performed its RK4/drag update in the bridge.
+        // Hold that discrete world velocity without a second actuator model.
+        x_ = target_x_; y_ = target_y_; w_ = target_w_;
+      } else {
+        x_ += Limit(target_x_ - x_, acceleration_ * dt);
+        y_ += Limit(target_y_ - y_, acceleration_ * dt);
+        w_ += Limit(target_w_ - w_, angular_acceleration_ * dt);
+      }
     }
     const auto pose = model_->WorldPose();
     const double yaw = pose.Rot().Yaw();
-    const ignition::math::Vector3d translation(std::cos(yaw) * x_ - std::sin(yaw) * y_,
-                                              std::sin(yaw) * x_ + std::cos(yaw) * y_, 0);
+    const ignition::math::Vector3d translation(
+        world_commands_ ? x_ : std::cos(yaw) * x_ - std::sin(yaw) * y_,
+        world_commands_ ? y_ : std::sin(yaw) * x_ + std::cos(yaw) * y_, 0);
     const ignition::math::Vector3d omega(0, 0, w_);
     // Twist is defined at base_footprint, while Gazebo link velocities are at
     // each centre of mass. Apply v_CoG = v_base + omega x r consistently.
@@ -142,6 +150,7 @@ class JetAutoROS2 : public ModelPlugin {
   double lidar_yaw_ = 0;
   Clock::time_point received_;
   bool have_command_ = false;
+  bool world_commands_ = false;
   double x_ = 0, y_ = 0, w_ = 0, target_x_ = 0, target_y_ = 0, target_w_ = 0;
   double last_time_ = 0, last_publish_ = 0;
   double max_x_, max_y_, max_w_, acceleration_, angular_acceleration_, timeout_;

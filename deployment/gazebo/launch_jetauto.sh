@@ -13,14 +13,15 @@ container_name=sigmarl-jetauto-humble
 case "$action" in
   policy) exec /usr/bin/python3 "$task_root/run_policy.py" "$@" ;;
   references) exec docker exec "$container_name" /bin/bash /workspace/ros2/run.sh references "$@" ;;
+  vision|vision-check|camera-view) exec docker exec "$container_name" /bin/bash /workspace/ros2/run.sh "$action" "$@" ;;
   stop) exec docker stop "$container_name" ;;
   check|test|drive|reset|demo-start|demo-stop|policy-stop|policy-status)
     exec docker exec "$container_name" /bin/bash /workspace/ros2/run.sh tools "$action" "$@" ;;
   run|gui|build) ;;
-  --help|-h) echo "Usage: bash deployment/gazebo/launch_jetauto.sh [run|gui|build] [--config NAME] | check|test|drive|reset|demo-start|demo-stop|policy|policy-stop|policy-status|references [--clear]|stop"; exit 0 ;;
-  *) echo "Usage: bash deployment/gazebo/launch_jetauto.sh [run|gui|build] [--config NAME] | check|test|drive|reset|demo-start|demo-stop|policy|policy-stop|policy-status|references [--clear]|stop" >&2; exit 2 ;;
+  --help|-h) echo "Usage: bash deployment/gazebo/launch_jetauto.sh [run|gui|build] [--config NAME] | check|test|drive|reset|demo-start|demo-stop|policy|policy-stop|policy-status|vision|vision-check|camera-view|references [--clear]|stop"; exit 0 ;;
+  *) echo "Usage: bash deployment/gazebo/launch_jetauto.sh [run|gui|build] [--config NAME] | check|test|drive|reset|demo-start|demo-stop|policy|policy-stop|policy-status|vision|vision-check|camera-view|references [--clear]|stop" >&2; exit 2 ;;
 esac
-profile=vmas_local_junction.json
+profile=jetauto_cpm_camera_crop_4m_single.json
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --config) profile="${2:?--config requires a profile filename}"; shift 2 ;;

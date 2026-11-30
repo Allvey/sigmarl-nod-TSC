@@ -118,7 +118,7 @@ class _RoadTrafficCore(BaseScenario):
         # Preserve legacy layouts' existing defaults; the new scene opts into
         # its own geometry/vehicle normalizers rather than the CPM defaults.
         default_scene = getattr(getattr(self, "parameters", None), "scenario_type", "CPM_mixed")
-        if default_scene != "CPM_mixed_jetauto":
+        if default_scene not in ("CPM_mixed_jetauto", "CPM_mixed_single_lane"):
             default_scene = "CPM_mixed"
         scenario_type = kwargs.pop(
             "scenario_type", default_scene
@@ -355,7 +355,7 @@ class _RoadTrafficCore(BaseScenario):
             )
 
         # Logs
-        if self.parameters.scenario_type == "CPM_mixed_jetauto" and list(self.parameters.cpm_scenario_probabilities) != [1., 0., 0.]:
+        if self.parameters.scenario_type in ("CPM_mixed_jetauto", "CPM_mixed_single_lane") and list(self.parameters.cpm_scenario_probabilities) != [1., 0., 0.]:
             raise ValueError("The local JetAuto road has intersection routes only; use cpm_scenario_probabilities=[1,0,0]")
         if self.parameters.is_testing_mode:
             print(colored(f"[INFO] Testing mode", "red"))

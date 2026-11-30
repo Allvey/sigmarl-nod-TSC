@@ -15,8 +15,8 @@ def rotate(points, angle):
     return (np.asarray(points) @ np.array([[c, s], [-s, c]])).tolist()
 
 
-def reference_routes(width, extent, radius):
-    join = width + radius + 0.1
+def reference_routes(width, extent, radius, join_padding=0.1):
+    join = width + radius + join_padding
     routes = []
     for approach, angle in (("east", math.pi), ("north", -math.pi / 2), ("west", 0), ("south", math.pi / 2)):
         for maneuver in ("straight", "left", "right"):
@@ -43,7 +43,7 @@ def reference_routes(width, extent, radius):
 def validate_reference_routes(metadata, geometry):
     """Reject an old route file even when its route indices still match."""
     expected = reference_routes(metadata["lane_width"], metadata["map"]["approach_extent"],
-                                metadata["map"]["corner_radius"])
+                                metadata["map"]["corner_radius"], metadata["map"].get("reference_join_padding", .1))
     actual = geometry.get("routes", {}).get("intersection", [])
     if len(actual) != len(expected):
         raise ValueError("Reference route count disagrees with the current junction")
@@ -138,7 +138,8 @@ def prepare(config):
     hold = traffic.get("holding_distance", 1.35)
     if not width + radius + 0.3 <= hold < extent - 0.4:
         raise ValueError("Holding line must keep the whole vehicle outside the conflict area")
-    routes = reference_routes(width, extent, radius)
+    padding = config["map"].get("reference_join_padding", .1)
+    routes = reference_routes(width, extent, radius, padding)
     lanes = []
     for approach in range(4):
         for kind in ("incoming", "outgoing"):
@@ -187,7 +188,7 @@ def prepare(config):
             markings.append({"style": "solid", "points": [[sx * width, sy * extent], [sx * width, sy * (width + radius)]]})
     for axis in (0, 1):
         for sign in (-1, 1):
-            line = [[sign * (width + radius + 0.1), 0], [sign * extent, 0]]
+            line = [[sign * (width + radius + padding), 0], [sign * extent, 0]]
             if axis:
                 line = [p[::-1] for p in line]
             markings.append({"style": "dashed", "points": line})

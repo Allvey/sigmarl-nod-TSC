@@ -1,0 +1,30 @@
+{
+  "extends": "jetauto_local_junction.json",
+  "training_scenario": "CPM_mixed_single_lane",
+  "robot_type": "vmas_box",
+  "interfaces": {"command_topic": "controller/world_cmd_vel"},
+  "arena_size": [3.6, 3.6],
+  "lane_width": 0.18,
+  "road_guard_tolerance": 0.0,
+  "map": {
+    "approach_extent": 1.5, "corner_radius": 0.15,
+    "reference_join_padding": 0.1,
+    "marking_width": 0.008, "dash_length": 0.06, "dash_gap": 0.04,
+    "show_policy_references": false
+  },
+  "camera": {"height": 3.2},
+  "vehicle": {
+    "length": 0.16, "width": 0.08,
+    "tag_size": 0.05, "tag_height": 0.055,
+    "max_speed": 1.0, "max_lateral_speed": 1.0, "max_yaw_rate": 8.0,
+    "max_acceleration": 10000.0, "max_yaw_acceleration": 10000.0
+  },
+  "actuator": {"world_velocity_commands": true},
+  "traffic": {"enabled": false, "speed": 1.0, "holding_distance": 0.9, "exit_margin": 0.15},
+  "ground_tags": [
+    {"id": 0, "x": -1.65, "y": -1.65, "size": 0.065},
+    {"id": 1, "x": 1.65, "y": -1.65, "size": 0.065},
+    {"id": 2, "x": 1.65, "y": 1.65, "size": 0.065},
+    {"id": 3, "x": -1.65, "y": 1.65, "size": 0.065}
+  ]
+}

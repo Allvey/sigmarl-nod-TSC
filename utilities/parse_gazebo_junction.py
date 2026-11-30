@@ -33,7 +33,7 @@ class ParseGazeboJunction:
         w, extent, radius = self.config["lane_width"], self.config["map"]["approach_extent"], self.config["map"]["corner_radius"]
         # Dense, uniform samples make CPM_mixed's index 6 .. N/2 spawn window
         # well-defined on this smaller map; no fixed car/approach assignments.
-        self.reference_spacing_model = 0.02
+        self.reference_spacing_model = layout.get("reference_spacing_model", 0.02)
         for route in self.geometry["routes"]["intersection"]:
             points = np.asarray(route["center_line"]) / self.space_scale
             arc = np.r_[0, np.linalg.norm(np.diff(points, axis=0), axis=1).cumsum()]

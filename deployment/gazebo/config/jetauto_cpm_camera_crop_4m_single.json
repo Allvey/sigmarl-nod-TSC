@@ -1,0 +1,9 @@
+{
+  "extends": "jetauto_cpm_camera_crop.json",
+  "map": {"crop_bounds": [-2, 2, -2, 2]},
+  "cameras": [
+    {"name": "overhead_camera", "model_name": "OS05A10_camera_0",
+     "x": 0, "y": -2.6, "target": [0, -0.9, 0]}
+  ],
+  "camera_placement_note": "Single OS05A10 at 2.5m height, 0.6m outside the south edge of the central 4x4m crop. Known pinhole geometry covers all four ground tags including quiet zones; runtime detection and vehicle-route visibility are validated separately."
+}

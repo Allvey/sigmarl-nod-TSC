@@ -111,6 +111,13 @@ def sample_route(points, distance):
 def prepare(config):
     config = copy.deepcopy(config)
     data = read_map(config["map"]["scale"])
+    crop = config["map"].get("crop_bounds")
+    if crop:
+        if __package__:
+            from .cpm_crop import apply_crop
+        else:
+            from cpm_crop import apply_crop
+        data = apply_crop(data, crop)
     padding = config["map"]["padding"]
     if padding < 0.5:
         raise ValueError("CPM corner tags require at least 0.5 m of padding")
@@ -121,12 +128,26 @@ def prepare(config):
     tx, ty = [size / 2 - padding / 2 for size in config["arena_size"]]
     config["ground_tags"] = [{"id": i, "x": x, "y": y, "size": 0.3}
                              for i, (x, y) in enumerate(((-tx, -ty), (tx, -ty), (tx, ty), (-tx, ty)))]
+    if crop:
+        x0, x1, y0, y1 = crop
+        if not np.allclose([x0 + x1, y0 + y1], 0):
+            raise ValueError("The arena floor currently requires a crop centred at map origin")
+        config["arena_size"] = [x1 - x0, y1 - y0]
+        config["map"]["activity_bounds"] = crop
+        config["ground_tags"] = [{"id": i, "x": x, "y": y, "size": .2} for i, (x, y) in enumerate(
+            ((x0 + .25, y0 + .25), (x1 - .25, y0 + .25), (x1 - .25, y1 - .25), (x0 + .25, y1 - .25)))]
     if len(config["cars"]) != data["source_n_agents"]:
         raise ValueError("CPM_mixed must use the configured canonical agent count")
     for car in config["cars"]:
-        route = data["routes"][car["route_group"]][car["route_index"]]
+        route = data.get("active_routes", data["routes"])[car["route_group"]][car["route_index"]]
         car["x"], car["y"], car["yaw"] = sample_route(route["center_line"], car["spawn_distance"])
         car["route_lanelet_ids"] = route["lanelet_ids"]
+    if config.get("spawn_randomization", {}).get("enabled"):
+        if __package__:
+            from .cpm_spawns import sample_spawns
+        else:
+            from cpm_spawns import sample_spawns
+        config = sample_spawns(config, data)
     return config, data
 
 
@@ -156,11 +177,23 @@ def dashed_segments(points, dash, gap):
         position += length
 
 
-def write_mesh(data, options, path):
+def write_mesh(data, options, path, markings=None):
     """One coloured Collada mesh for exact lane ribbons and line markings."""
     vertices, groups = [], {"road": [], "solid": [], "dashed": []}
 
     def triangle(a, b, c, z, group):
+        if "crop_bounds" in data:
+            if __package__:
+                from .cpm_crop import clip_polygon
+            else:
+                from cpm_crop import clip_polygon
+            polygon = clip_polygon([a, b, c], data["crop_bounds"])
+            for i in range(1, len(polygon) - 1):
+                raw_triangle(polygon[0], polygon[i], polygon[i + 1], z, group)
+        else:
+            raw_triangle(a, b, c, z, group)
+
+    def raw_triangle(a, b, c, z, group):
         cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
         if abs(cross) < 1e-12:
             return
@@ -180,7 +213,6 @@ def write_mesh(data, options, path):
         triangle(a + normal, a - normal, b - normal, 0.002, group)
         triangle(a + normal, b - normal, b + normal, 0.002, group)
 
-    markings = data.get("markings")
     if "road_triangles" in data:
         for a, b, c in data["road_triangles"]:
             triangle(a, b, c, 0.001, "road")
@@ -191,15 +223,11 @@ def write_mesh(data, options, path):
                 triangle(left[i], right[i], right[i + 1], 0.001, "road")
                 triangle(left[i], right[i + 1], left[i + 1], 0.001, "road")
     if markings is None:
-        markings, seen = [], set()
-        for lane in data["lanelets"]:
-            for side in ("left", "right"):
-                points, marking = lane[side + "_boundary"], lane[side + "_marking"]
-                key = (marking, tuple(tuple(round(c, 7) for c in p) for p in points))
-                if key in seen or (marking, key[1][::-1]) in seen:
-                    continue
-                seen.add(key)
-                markings.append({"points": points, "style": marking})
+        if __package__:
+            from .cpm_markings import physical_markings
+        else:
+            from cpm_markings import physical_markings
+        markings = physical_markings(data, options)
     for marking in markings:
         points = marking["points"]
         if marking["style"] == "solid":

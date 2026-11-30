@@ -13,16 +13,19 @@ import uuid
 
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import qos_profile_sensor_data, QoSProfile, ReliabilityPolicy
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
+from rosgraph_msgs.msg import Clock
 from std_srvs.srv import SetBool
+from std_msgs.msg import String
+from rclpy.qos import DurabilityPolicy
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from local_junction import inside_road, project_route, route_length
 from policy_contract import (PROTOCOL, atomic_json, body_twist, native_world_velocity, footprint, json_sha256,
-                             receive_packet, rectangles_overlap, send_packet)
+                             receive_packet, rectangles_overlap, send_packet, resolve_speed_limit)
 
 
 class PolicyBridge(Node):
@@ -31,19 +34,33 @@ class PolicyBridge(Node):
         self.args = args
         metadata_path = ROOT / "generated/ros2/arena_metadata.json"
         self.config = json.loads(metadata_path.read_text())
+        self.args.speed_limit = resolve_speed_limit(args.speed_limit, self.config)
         self.manifest = json.loads((ROOT / "runtime/ros2/policy_manifest.json").read_text())
+        if self.manifest["state_source"] != args.state_source:
+            raise ValueError("Policy worker and ROS2 state sources disagree")
+        self.clock = None
+        self.create_subscription(Clock, "/clock", self.on_clock,
+                                 QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+        self.state_fault_ages = None
         if hashlib.sha256(metadata_path.read_bytes()).hexdigest() != self.manifest["scene_sha256"]:
             raise ValueError("Inference worker and ROS2 scene configurations disagree")
         geometry = json.loads((ROOT / "generated/ros2/cpm_map.json").read_text())
         if json_sha256(geometry) != self.manifest["geometry_sha256"]:
             raise ValueError("ROS2 and policy worker loaded different reference geometry")
         self.routes = geometry["routes"]["intersection"]
+        self.cpm_road = None
+        if self.config.get("scenario") == "CPM_mixed":
+            from cpm_road import CPMRoad
+            self.cpm_road = CPMRoad(geometry)
+            for name, index in self.manifest["route_indices"].items():
+                self.routes[index]["center_line"] = self.manifest["reference_paths_world_m"][name]
         self.names = [c["name"] for c in self.config["cars"]]
         self.controlled = set(args.cars or self.names)
         if not self.controlled <= set(self.names):
             raise ValueError("Unknown controlled car")
         self.session = uuid.uuid4().hex
         self.states, self.stamps, self.received, self.publishers_by_car = {}, {}, {}, {}
+        self.camera_batches = {}
         self.commands = {name: [0.0, 0.0, 0.0] for name in self.names}
         if self.manifest["protocol"] != PROTOCOL or self.manifest["dynamics"]["substeps"] != 1:
             raise ValueError("Unsupported native dynamics contract")
@@ -65,10 +82,16 @@ class PolicyBridge(Node):
         self.stream = self.connection.makefile("rwb")
         self.trace = (ROOT / "runtime/ros2/policy_trace.jsonl").open("w", buffering=1)
         self.create_service(SetBool, "/policy_bridge/set_enabled", self.set_enabled)
+        self.input_display = self.create_publisher(
+            String, "/policy_bridge/model_input", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         for name in self.names:
-            self.create_subscription(Odometry, f"/{name}/ground_truth", lambda msg, name=name: self.receive(name, msg), qos_profile_sensor_data)
+            suffix = "camera_odometry" if args.state_source == "camera" else "ground_truth"
+            self.create_subscription(Odometry, f"/{name}/{suffix}", lambda msg, name=name: self.receive(name, msg), qos_profile_sensor_data)
             self.publishers_by_car[name] = self.create_publisher(Twist, f"/{name}/{self.config['interfaces']['command_topic']}", 1)
         self.create_timer(0.05, self.tick)
+
+    def on_clock(self, message):
+        self.clock = message.clock.sec + message.clock.nanosec * 1e-9
 
     def receive(self, name, message):
         p, q, v = message.pose.pose.position, message.pose.pose.orientation, message.twist.twist
@@ -77,14 +100,32 @@ class PolicyBridge(Node):
         if message.header.frame_id != "map" or message.child_frame_id != name + "/base_footprint" or not all(math.isfinite(value) for value in state):
             self.fail("Invalid odometry frame or nonfinite state: " + name)
             return
-        self.states[name] = state
-        self.stamps[name] = message.header.stamp.sec + message.header.stamp.nanosec * 1e-9
-        self.received[name] = time.monotonic()
+        stamp_ns = message.header.stamp.sec*1000000000 + message.header.stamp.nanosec
+        received = time.monotonic()
+        if self.args.state_source == "camera":
+            batch = self.camera_batches.setdefault(stamp_ns, {})
+            batch[name] = (state, received)
+            if len(batch) == len(self.names):
+                if not self.stamps or stamp_ns/1e9 > min(self.stamps.values()):
+                    self.states = {n: item[0] for n, item in batch.items()}
+                    self.stamps = {n: stamp_ns/1e9 for n in self.names}
+                    self.received = {n: item[1] for n, item in batch.items()}
+                self.camera_batches = {t: b for t, b in self.camera_batches.items() if t > stamp_ns}
+            # Bound incomplete packets if one stream is missing. The usual
+            # startup/freshness watchdogs will stop instead of mixing times.
+            for old in sorted(self.camera_batches)[:-10]:
+                del self.camera_batches[old]
+        else:
+            self.states[name] = state
+            self.stamps[name] = stamp_ns/1e9
+            self.received[name] = received
 
     def publish(self, commands):
         if self.args.dry_run:
             return
         for name, command in commands.items():
+            if self.config.get("actuator", {}).get("world_velocity_commands"):
+                command = self.world_targets[name]
             message = Twist()
             message.linear.x, message.linear.y, message.angular.z = map(float, command)
             self.publishers_by_car[name].publish(message)
@@ -114,16 +155,22 @@ class PolicyBridge(Node):
 
     def guard(self):
         vehicle, layout = self.config["vehicle"], self.config["map"]
+        tolerance = self.config.get("road_guard_tolerance", .025)
         for name, state in self.states.items():
-            for point in footprint(state, vehicle["length"], vehicle["width"]):
-                if not inside_road(point, self.config["lane_width"] + 0.025,
-                                   layout["approach_extent"] + 0.025, layout["corner_radius"]):
-                    self.guard_details = {"kind": "road_exit", "car": name,
-                                          "position_m": state[:2], "yaw_rad": state[2],
-                                          "violating_corner_m": list(point),
-                                          "road_half_width_m": self.config["lane_width"], "tolerance_m": 0.025,
-                                          "stamp": self.stamps[name]}
-                    return name + " footprint left the local road"
+            corners = footprint(state, vehicle["length"], vehicle["width"])
+            if self.cpm_road is not None:
+                bad = self.cpm_road.violating_point(corners, tolerance)
+                points = [] if bad is None else [bad]
+            else:
+                points = [p for p in corners if not inside_road(p, self.config["lane_width"] + tolerance,
+                           layout["approach_extent"] + tolerance, layout["corner_radius"])]
+            for point in points:
+                self.guard_details = {"kind": "road_exit", "car": name,
+                                      "position_m": state[:2], "yaw_rad": state[2],
+                                      "violating_corner_m": list(point),
+                                      "road_half_width_m": self.config["lane_width"], "tolerance_m": tolerance,
+                                      "stamp": self.stamps[name]}
+                return name + " footprint left the road"
         # Account for the existing acceleration-limited stopping transient.
         # This is a simulation stop guard, not a learned safety filter.
         horizon = max(math.hypot(*state[3:5]) / vehicle["max_acceleration"] + 0.1 for state in self.states.values())
@@ -154,7 +201,9 @@ class PolicyBridge(Node):
         data = {"enabled": not self.exit_requested, "dry_run": self.args.dry_run,
                 "controller": "frozen Actor/NOD", "checkpoint": self.manifest["checkpoint"],
                 "n_agents": len(self.names),
-                "state_source": "Gazebo ground_truth", "frames": self.frames, "fault": self.fault,
+                "state_source": self.args.state_source, "frames": self.frames, "fault": self.fault,
+                "state_age_sim_s": ({n: self.clock-t for n, t in self.stamps.items()} if self.clock is not None else {}),
+                "state_fault_ages_sim_s": self.state_fault_ages,
                 "guard_details": self.guard_details,
                 "stop_reason": self.reason, "completed": sorted(self.completed),
                 "controlled": sorted(self.controlled), "route_indices": self.manifest["route_indices"],
@@ -184,6 +233,21 @@ class PolicyBridge(Node):
             return
         if any(now - self.received[name] > 0.5 for name in self.names):
             self.fail("Odometry is stale or Gazebo is paused")
+            return
+        if self.clock is None:
+            return
+        ages = {n: self.clock-t for n, t in self.stamps.items()}
+        # DDS image/odometry and /clock callbacks can be delivered in either
+        # order. Wait briefly for /clock rather than declaring a valid new
+        # camera sample invalid as soon as its callback runs.
+        if any(a < 0 for a in ages.values()):
+            if any(a < -.1 or (a < 0 and now-self.received[n] > .1) for n, a in ages.items()):
+                self.state_fault_ages = ages
+                self.fail("State source timestamps are ahead of the simulation clock")
+            return
+        if any(a > .35 for a in ages.values()):
+            self.state_fault_ages = ages
+            self.fail("State source timestamps are stale")
             return
         stamp = min(self.stamps.values())
         if max(self.stamps.values()) - stamp > 0.11:
@@ -236,6 +300,18 @@ class PolicyBridge(Node):
                 self.frames += 1
                 self.last_reply_wall = now
                 self.last_response = result
+                snapshot = {"session": self.session, "seq": self.pending["seq"], "stamp": self.pending["stamp"],
+                            "state_source": self.args.state_source, "checkpoint": self.manifest["checkpoint"],
+                            "scene_sha256": self.manifest["scene_sha256"], "geometry_sha256": self.manifest["geometry_sha256"],
+                            "states": self.pending["states"], "observations": result["observations"],
+                            "reference_points_model": result["reference_points_model"],
+                            "space_scale": self.manifest["space_scale"], "time_scale": self.manifest["time_scale"],
+                            "model_origin": self.manifest["model_origin"],
+                            "vehicle_size_m": self.manifest["vehicle_size_m"]}
+                atomic_json(ROOT / "runtime/ros2/model_input_snapshot.json", snapshot)
+                display_message = String()
+                display_message.data = json.dumps(snapshot, allow_nan=False)
+                self.input_display.publish(display_message)
                 self.trace.write(json.dumps({"request": self.pending, "response": result,
                                              "commands": self.commands, "world_velocity_targets": self.world_targets}, allow_nan=False) + "\n")
                 self.max_command_speed = max(self.max_command_speed, max(math.hypot(*v[:2]) for v in self.commands.values()))
@@ -294,12 +370,13 @@ class PolicyBridge(Node):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--duration", type=float, default=60, help="Bounded simulation seconds")
-    parser.add_argument("--speed-limit", type=float, default=0.2)
+    parser.add_argument("--speed-limit", type=float, default=None, help="Defaults to the scene policy speed")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--cars", nargs="+")
+    parser.add_argument("--state-source", choices=("camera", "ground_truth"), default="camera")
     args = parser.parse_args()
-    if not (0 < args.duration <= 600 and 0 < args.speed_limit <= 0.3):
-        parser.error("Duration must be in (0,600], speed limit in (0,0.3]")
+    if not (0 < args.duration <= 600) or (args.speed_limit is not None and not 0 < args.speed_limit <= .5):
+        parser.error("Duration must be in (0,600], speed limit in (0,0.5]")
     rclpy.init()
     node = PolicyBridge(args)
     try:

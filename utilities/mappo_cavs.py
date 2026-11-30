@@ -97,15 +97,22 @@ from utilities.nod_marl.deadlock import DeadlockCriticManager
 from utilities.nod_marl.safety_value import SafetyValueManager, DeterministicSafetySampler
 from utilities.nod_marl.barrier import prepare_barrier_advantage
 from utilities.nod_marl.finetune import actor_warmup_frozen, approximate_policy_kl
+from utilities.ppo_numerics import require_finite_loss, ppo_update_guard
 from utilities.nod_marl.gate_training import ordered_gate_windows, freeze_actor_body_gradients
 from utilities.nod_marl.checkpointing import snapshot_state, write_scored_checkpoint
 
 class BoundedNormalParamExtractor(NormalParamExtractor):
     """Keep the original scale mapping and floor, with a fixed upper bound."""
 
+    def __init__(self, loc_limit=0., scale_min=0.0001):
+        super().__init__()
+        self.loc_limit, self.scale_min = float(loc_limit), float(scale_min)
+
     def forward(self, tensor):
         loc, scale = super().forward(tensor)
-        return loc, scale.clamp_max(1.0)
+        if self.loc_limit:
+            loc = self.loc_limit * torch.tanh(loc / self.loc_limit)
+        return loc, scale.clamp(self.scale_min, 1.0)
 
 
 def _load_behavior_variance_bounds(prefix, device):
@@ -483,7 +490,7 @@ def mappo_cavs(parameters: Parameters):
             num_cells=256,
             activation_class=torch.nn.Tanh,
         ),
-        BoundedNormalParamExtractor(),
+        BoundedNormalParamExtractor(loc_limit=parameters.actor_loc_limit, scale_min=parameters.actor_scale_min),
     )
 
     # print("policy_net:", policy_net, "\n")
@@ -996,6 +1003,9 @@ def mappo_cavs(parameters: Parameters):
             kl_stopped = False
             ppo_updates = 0
             kl_last = kl_max = 0.
+            update_kl_limit = (parameters.safety_finetune_target_kl if finetune else parameters.ppo_target_kl)
+            guard_kl_max = 0.
+            ratio_guard_stopped = False
             if finetune:
                 barrier_metrics['finetune_actor_frozen'] = float(freeze_actor)
             gate_only = bool(gate_parameters and not freeze_actor
@@ -1097,6 +1107,15 @@ def mappo_cavs(parameters: Parameters):
                     else:
                         mini_batch_data, info = replay_buffer.sample(return_info=True)
 
+                    if update_kl_limit > 0:
+                        guard = ppo_update_guard(loss_module, mini_batch_data, update_kl_limit)
+                        guard_kl_max = max(guard_kl_max, guard["approximate_kl"])
+                        if guard["stop"]:
+                            kl_stopped = True
+                            ratio_guard_stopped = guard["ratio_unsafe"]
+                            kl_last = guard["approximate_kl"]
+                            kl_max = max(kl_max, kl_last)
+                            break
                     loss_vals = loss_module(mini_batch_data)
 
                     loss_value = (
@@ -1115,8 +1134,8 @@ def mappo_cavs(parameters: Parameters):
                         ).mode
                         combined_loss = combined_loss + safety_manager.actor_loss(actor_td, action)
 
-                    assert not combined_loss.isnan().any()
-                    assert not combined_loss.isinf().any()
+                    require_finite_loss(combined_loss, loss_vals, loss_module, mini_batch_data,
+                                        parameters.where_to_save, int(pbar.n + 1), ppo_updates)
 
                     # PPO updates Actor, message aggregator, optional evidence
                     # gate and task Critic; the NOD predictor remains separate.
@@ -1148,13 +1167,14 @@ def mappo_cavs(parameters: Parameters):
                     last_loss_value = combined_loss.detach().mean().item()
 
                     torch.nn.utils.clip_grad_norm_(
-                        loss_module.parameters(), parameters.max_grad_norm
+                        loss_module.parameters(), parameters.max_grad_norm,
+                        error_if_nonfinite=True,
                     )  # Optional
 
                     optim.step()
                     optim.zero_grad()
                     ppo_updates += 1
-                    if finetune:
+                    if update_kl_limit > 0:
                         with torch.no_grad():
                             probe_td = mini_batch_data.detach().clone()
                             new_log_prob = loss_module.actor.get_dist(
@@ -1163,7 +1183,7 @@ def mappo_cavs(parameters: Parameters):
                             kl_last = float(approximate_policy_kl(
                                 new_log_prob, mini_batch_data.get(('agents', 'sample_log_prob'))))
                         kl_max = max(kl_max, kl_last)
-                        if kl_last > parameters.safety_finetune_target_kl:
+                        if kl_last > update_kl_limit:
                             kl_stopped = True
                             break
 
@@ -1193,6 +1213,10 @@ def mappo_cavs(parameters: Parameters):
                             mini_batch_data.set(loss_module.tensor_keys.advantage, frozen_advantage)
                 if kl_stopped:
                     break
+            barrier_metrics.update(ppo_updates=float(ppo_updates), ppo_kl_stopped=float(kl_stopped),
+                                   ppo_kl_max=kl_max, ppo_preupdate_kl_max=guard_kl_max,
+                                   ppo_ratio_guard_stopped=float(ratio_guard_stopped),
+                                   ppo_target_kl=update_kl_limit)
             if finetune:
                 finetune_actor_batches += int(ppo_updates > 0)
                 if gate_progress is not None:
@@ -1205,6 +1229,9 @@ def mappo_cavs(parameters: Parameters):
                     after_mode = loss_module.actor.get_dist(action_probe, params=loss_module.actor_params).mode
                     barrier_metrics['actor_probe_mode_delta_abs'] = float((after_mode - before_mode).abs().mean())
                     barrier_metrics['actor_probe_scale_delta_abs'] = float((action_probe.get(('agents', 'scale')) - before_scale).abs().mean())
+                    barrier_metrics['actor_probe_loc_abs_max'] = float(action_probe.get(('agents', 'loc')).abs().max())
+                    barrier_metrics['actor_probe_scale_min'] = float(action_probe.get(('agents', 'scale')).min())
+                    barrier_metrics['actor_probe_scale_max'] = float(action_probe.get(('agents', 'scale')).max())
                     barrier_metrics['actor_probe_count'] = float(action_probe.numel())
                     if parameters.safety_control_mode == 'dgppo':
                         after_log_prob = loss_module.actor.get_dist(action_probe, params=loss_module.actor_params).log_prob(

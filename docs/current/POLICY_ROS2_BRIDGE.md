@@ -1,5 +1,21 @@
 # reward7.38 策略接入 ROS2 / Gazebo
 
+最新默认场景为[中央 4×4 m 路口与单相机](CPM_SINGLE_CAMERA_4M.md)，
+配置 `jetauto_cpm_camera_crop_4m_single.json`。下文双相机、完整地图和局部简化路口是历史对照配置。
+
+**当前输入已切换为相机定位**：`policy --duration 5` 自动启动当前配置的相机 Tag 定位，
+输入 `/car_N/camera_odometry`，不订阅车体真值。只有显式 `--state-source ground_truth`
+才使用真值。当前运行、原理与验证记录见 [相机策略输入](CAMERA_POLICY_INPUT.md)。
+以下完整地图与局部路口的真值接入、车辆数量和默认参数描述保留为历史对照。
+
+**2026-11-30 默认已恢复完整 CPM_mixed 并换为 JetAuto**：配置 `jetauto_cpm_policy.json`，4 台
+0.302×0.26 m 官方 JetAuto 模型，车道宽 0.45 m，原始地图三倍缩放。默认 `gui` 与 `policy`
+使用这份地图，详见[完整 CPM 场景](CPM_MIXED_GAZEBO.md)。输入是四车真值，输出为
+`controller/world_cmd_vel`，包含原图坐标偏移和原生参考点采样。
+车体长宽比与训练小车不同，观测和道路保护使用实际外廓；仍采用平面速度控制近似。
+下文三车局部路口与 JetAuto 的尺寸、路线和验证记录属于历史对照；
+要使用局部场景，需显式传入 `--config vmas_local_junction.json`。
+
 桥接将已下载的误差尺度 NOD-DGPPO 控制检查点接到局部双车道路口。
 输入为三台车辆的 Gazebo `ground_truth`，输出为各车的 `controller/cmd_vel`。
 Actor、消息网络和 NOD 使用保存权重进行确定性推理，不执行训练，也不使用规则路权队列。

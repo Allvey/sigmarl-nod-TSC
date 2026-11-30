@@ -12,6 +12,7 @@ REWARD_VERSION = "cpm_original"
 V3_REWARD_VERSION = "jetauto_reward_v3"
 SUPPORTED_VERSIONS = (REWARD_VERSION, "jetauto_reward_v2", V3_REWARD_VERSION)
 SCENE = "CPM_mixed_jetauto"
+SCENES = (SCENE, "CPM_mixed_single_lane")
 
 
 def reward_contract(version=REWARD_VERSION):
@@ -135,16 +136,19 @@ class JetAutoRewardMixin:
 
     def _init_params(self, batch_dim, device, **kwargs):
         super()._init_params(batch_dim, device, **kwargs)
-        if self.parameters.scenario_type == SCENE:
+        if self.parameters.scenario_type in SCENES:
             saved = None
             if not hasattr(self, "jetauto_reward_version"):
                 if getattr(self.parameters, "is_load_model", False):
                     saved = saved_reward_contract(self.parameters.where_to_save)
-                    self.jetauto_reward_version = saved["version"] if saved else "jetauto_reward_v2"
+                    self.jetauto_reward_version = saved["version"] if saved else (
+                        REWARD_VERSION if self.parameters.scenario_type == "CPM_mixed_single_lane" else "jetauto_reward_v2")
                 else:
                     self.jetauto_reward_version = getattr(self.parameters, "jetauto_reward_version", REWARD_VERSION)
             if not hasattr(self, "jetauto_reward_contract"):
                 self.jetauto_reward_contract = saved or reward_contract(self.jetauto_reward_version)
+            if self.parameters.scenario_type == "CPM_mixed_single_lane" and self.jetauto_reward_version != REWARD_VERSION:
+                raise ValueError("The CPM single-lane scene uses the original CPM reward")
             if self.jetauto_reward_version == "cpm_original":
                 # All original default coefficients. Normalizers and distance
                 # thresholds retain their original geometry-dependent formulas.
@@ -165,7 +169,7 @@ class JetAutoRewardMixin:
 
     def _update_state_before_rewarding(self, agent, agent_index):
         result = super()._update_state_before_rewarding(agent, agent_index)
-        if self.parameters.scenario_type == SCENE and agent_index == 0:
+        if self.parameters.scenario_type in SCENES and agent_index == 0:
             # File loading also works inside the isolated upstream utilities
             # namespace, without importing the NOD project's other modules.
             import importlib.util
@@ -187,7 +191,7 @@ class JetAutoRewardMixin:
         return result
 
     def reset_world_at(self, env_index=None, agent_index=None):
-        partial = self.parameters.scenario_type == SCENE and agent_index is not None
+        partial = self.parameters.scenario_type in SCENES and agent_index is not None
         if partial:
             # Official upstream clears the whole ring even for a single-car
             # reset. Preserve it before delegating, then patch just this car.
@@ -211,7 +215,7 @@ class JetAutoRewardMixin:
         return result
 
     def reward(self, agent):
-        if self.parameters.scenario_type != SCENE:
+        if self.parameters.scenario_type not in SCENES:
             return super().reward(agent)
         index = self.world.agents.index(agent)
         # Capture before the inherited reward advances history and references.
@@ -299,7 +303,7 @@ class JetAutoRewardMixin:
 
     def info(self, agent):
         info = super().info(agent)
-        if self.parameters.scenario_type == SCENE:
+        if self.parameters.scenario_type in SCENES:
             index = self.world.agents.index(agent)
             for key, value in self.reward_components.items():
                 info["reward_component_" + key] = value[:, index].clone()
