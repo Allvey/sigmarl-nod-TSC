@@ -55,6 +55,10 @@ if parameters.safety_control_mode == "dgppo":
           f"road safe/recovery={parameters.dgppo_road_alpha_safe}/"
           f"{parameters.dgppo_road_alpha_recovery}; opinion gain={parameters.dgppo_alpha_gain}; "
           f"deadzone={parameters.dgppo_opinion_deadzone}")
+    if parameters.safety_value_observed_floor_seconds or parameters.safety_value_loss_mode == "grouped_mse":
+        print(f"[INFO] Safety Value loss: {parameters.safety_value_loss_mode}; "
+              f"observed floor={parameters.safety_value_observed_floor_seconds}s; "
+              f"positive group fraction={parameters.safety_value_positive_loss_fraction}")
 print(f"[INFO] Actor opinion input: {parameters.nod_actor_opinion_mode}")
 print(f"[INFO] Vehicle risk: {parameters.vehicle_risk_geometry}; "
       f"clearance buffer={parameters.vehicle_clearance_buffer}m; "
@@ -64,6 +68,8 @@ if parameters.is_using_nod_opinion:
     print(f"[INFO] NOD training mode: {parameters.nod_training_mode}")
     if parameters.nod_training_mode == 'auxiliary_only':
         print('[INFO] Auxiliary-only: Actor, task Critic and message weights fixed; train NOD and Safety Value')
+    if parameters.nod_training_mode == 'value_only':
+        print('[INFO] Value-only: Actor, task Critic, messages and NOD fixed; refit Safety Value')
     if parameters.safety_control_mode == 'dgppo':
         print(f"[INFO] Safety penalty: scale={parameters.dgppo_penalty_scale}; "
               f"cap={parameters.dgppo_penalty_cap}; ramp batches={parameters.dgppo_ramp_batches}; "

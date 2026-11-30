@@ -3,15 +3,18 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from tensordict import TensorDict
 
+from scripts.evaluate_cbf_safety_value_refit import compare_rollout, summarize
 from test_dgppo_opinion import sample
 from test_dgppo_nod import make_policy, input_data, parameters
+from test_dgppo_minimal import states
 from test_nod_visualization import fixture
 from utilities.helper_training import Parameters
 from utilities.mappo_cavs import _load_policy_checkpoint
 from utilities.nod_marl.dgppo import opinion_alpha, dgppo_advantage, prepare_dgppo_advantage
 from utilities.nod_marl.finetune import actor_warmup_frozen
-from utilities.nod_marl.safety_value import SafetyValueManager
+from utilities.nod_marl.safety_value import SafetyValueManager, grouped_value_mse, observed_risk_window
 from utilities.nod_marl.visualization import opinion_alpha_lines
 
 
@@ -21,13 +24,13 @@ def config(stage):
 
 def test_stages_preserve_base_reward_observation_and_actuators():
     base = Parameters.from_json('configs/current/ppo_cbf_vehicle.json')
-    aux, control = config('01_auxiliary'), config('02_control')
+    aux, refit, control = (config(stage) for stage in ('01_auxiliary', '01b_value_refit', '02_control'))
     keys = ['seed', 'n_agents', 'scenario_type', 'dt', 'frames_per_batch', 'max_steps',
             'n_nearing_agents_observed', 'is_add_noise', 'is_observe_ref_path_other_agents',
             'control_rate_limits', 'control_continuity_weight', 'vehicle_circle_count',
             'vehicle_clearance_buffer', 'reward_profile', 'cbf_reward_alpha',
             'cbf_reward_normalizer', 'cbf_reward_lookahead', 'cbf_reward_vehicle_weight']
-    for p in (aux, control):
+    for p in (aux, refit, control):
         assert Parameters.from_dict(p.to_dict()).to_dict() == p.to_dict()
         assert all(getattr(base, key) == getattr(p, key) for key in keys)
         assert p.vehicle_risk_geometry == 'multi_circle'
@@ -37,7 +40,13 @@ def test_stages_preserve_base_reward_observation_and_actuators():
     assert not aux.is_using_safety_constraint and not aux.is_save_intermediate_model
     assert aux.training_init_checkpoint.endswith('/reward3.00') and aux.n_iters == 30
     assert control.nod_freeze_training and control.is_using_safety_constraint
-    assert control.training_init_checkpoint == aux.where_to_save + 'final'
+    assert refit.nod_training_mode == 'value_only' and refit.nod_freeze_training
+    assert refit.training_init_checkpoint == aux.where_to_save + 'final'
+    assert refit.n_iters == 10 and not refit.is_using_safety_constraint
+    assert control.training_init_checkpoint == refit.where_to_save + 'final'
+    for p in (refit, control):
+        assert p.safety_value_loss_mode == 'grouped_mse'
+        assert p.safety_value_observed_floor_seconds == .5
     assert control.n_iters == 70 and control.lr == 1e-5
     assert control.training_checkpoint_preupdate
     assert control.dgppo_weight == .2 and not control.dgppo_schedule
@@ -52,10 +61,11 @@ def test_auxiliary_configuration_rejects_behavior_updates(change):
 
 
 def test_auxiliary_freeze_survives_value_warmup():
-    aux, control = config('01_auxiliary'), config('02_control')
+    aux, refit, control = (config(stage) for stage in ('01_auxiliary', '01b_value_refit', '02_control'))
     for count in [0, 5, 100]:
         manager = SimpleNamespace(barrier_fit_batches=count)
         assert actor_warmup_frozen(aux, manager)
+        assert actor_warmup_frozen(refit, manager)
         assert actor_warmup_frozen(control, manager) == (count < 5)
 
 
@@ -86,18 +96,76 @@ def test_zero_column_migration_ignores_changing_auxiliary_context(tmp_path):
 
 
 def test_value_weights_transfer_and_control_contract_restarts_warmup(tmp_path):
-    aux, control = [SafetyValueManager(config(stage), 5, ('agents', 'observation'))
-                    for stage in ('01_auxiliary', '02_control')]
-    assert aux.contract == control.contract and aux.loss_contract == control.loss_contract
+    aux, refit, control = [SafetyValueManager(config(stage), 5, ('agents', 'observation'))
+                           for stage in ('01_auxiliary', '01b_value_refit', '02_control')]
+    assert aux.contract == refit.contract == control.contract
+    assert aux.loss_contract != refit.loss_contract == control.loss_contract
+    assert refit.observed_floor_steps == 10
     assert aux.contract['vehicle_geometry']['buffer'] == .02
     assert control.barrier_contract['penalty_cap'] == 1.
     assert control.barrier_contract['opinion_min_ttc'] == .5
     aux.barrier_fit_batches = 30
+    aux.sampler_state = {"seed": 99}
     path = tmp_path / 'value.pth'; torch.save(aux.checkpoint_state(), path)
+    assert refit.load_if_available(path, load_optimizer=False, continue_sampler=True)
+    assert refit.sampler_state == aux.sampler_state and refit.barrier_fit_batches == 0
+    assert not refit.optimizer.state
+    refit.barrier_fit_batches = 10
+    torch.save(refit.checkpoint_state(), path)
     assert control.load_if_available(path, load_optimizer=False)
     assert control.barrier_fit_batches == 0
     for a, b in zip(aux.model.parameters(), control.model.parameters()):
         torch.testing.assert_close(a, b)
+
+
+@pytest.mark.parametrize("boundary", ["identity", "terminal", "invisible"])
+def test_observed_window_keeps_terminal_successor_and_censors_trajectory_breaks(boundary):
+    current, following = states([[[[-1.]], [[-1.]], [[.4]], [[.8]]]],
+                                [[[[-1.]], [[.4]], [[.8]], [[1.]]]])
+    done = torch.zeros(1, 4, dtype=torch.bool)
+    valid = current["valid"].clone()
+    peak, steps = observed_risk_window(current, following, valid, done, .5, 2)
+    torch.testing.assert_close(peak.flatten(), torch.tensor([.1, .2, .4, .5], dtype=peak.dtype))
+    assert steps.flatten().tolist() == [2, 2, 2, 1]
+    if boundary == "identity":
+        current["other_gen"][:, 2:] = following["other_gen"][:, 2:] = 1
+    elif boundary == "terminal":
+        done[0, 1] = True
+    else:
+        valid[:, 2] = False
+    peak, steps = observed_risk_window(current, following, valid, done, .5, 4)
+    torch.testing.assert_close(peak.flatten()[:2], torch.tensor([.1, .2], dtype=peak.dtype))
+    assert steps.flatten().tolist()[:2] == [2, 1]
+
+
+def test_grouped_mse_uses_equal_head_means_and_single_group_fallback():
+    y = torch.tensor([[2., -1., -2., -3.], [-2., -1., -2., -3.]], requires_grad=True)
+    pred = torch.zeros_like(y, requires_grad=True)
+    valid = torch.ones_like(y, dtype=torch.bool)
+    valid[:, -1] = False
+    loss = grouped_value_mse(pred, y, valid, .25)
+    assert loss.item() == pytest.approx(.5 * (.25 * 4 + .75 * 2 + 4) / 2)
+    loss.backward()
+    assert y.grad is None and (pred.grad[:, -1] == 0).all()
+
+
+def test_value_comparison_excludes_incomplete_negative_windows():
+    current, following = states([[[[-1.] * 3]] * 4],
+                                [[[[-1.] * 3], [[1.] * 3], [[-1.] * 3], [[-1.] * 3]]])
+    rollout = TensorDict({"next": TensorDict({
+        "done": torch.tensor([[[False], [False], [True], [False]]]),
+        "successor": torch.ones(1, 4),
+    }, [1, 4])}, [1, 4])
+    before = SimpleNamespace(parameters=config('01b_value_refit'),
+                             state=lambda td: following if "successor" in td.keys() else current,
+                             model=lambda s: torch.full_like(s["g"], -1.))
+    after = SimpleNamespace(model=lambda s: torch.ones_like(s["g"]), observed_floor_steps=2)
+    counts = summarize([compare_rollout(before, after, rollout)])
+    assert counts["pair"]["warning"]["count"] == 2
+    assert counts["pair"]["warning"]["after_value_positive_rate"] == 1.
+    assert counts["pair"]["safe_window"]["count"] == 0
+    assert counts["pair"]["safe_window"]["before_value_positive_rate"] is None
+    assert counts["pair"]["censored"]["count"] == 2
 
 
 def guarded_data():

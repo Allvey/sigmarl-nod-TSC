@@ -4,12 +4,13 @@
 学习型安全更新。目的为改善交互中的提前判断与避让，同时尽量保留基础策略的通行能力。
 这是独立候选实验，尚无训练后的性能结论；固定的论文评估模型和默认入口保持原样。
 
-## 两阶段训练
+## 训练阶段
 
 | 阶段 | 初始化 | 更新的网络 | 固定的网络 | 轮数 |
 |---|---|---|---|---:|
 | `01_auxiliary` | CBF PPO 的 `reward3.00` | NOD、Safety Value | Actor、任务 Critic、Actor 消息编码器 | 30 |
-| `02_control` | 第一阶段的 `final` 全套权重 | Actor、任务 Critic、消息编码器、Safety Value | NOD | 70 |
+| `01b_value_refit` | `01_auxiliary/final` | Safety Value | Actor、任务 Critic、Actor 消息编码器、NOD | 10 |
+| `02_control` | `01b_value_refit/final` | Actor、任务 Critic、消息编码器、Safety Value | NOD | 70 |
 
 第二阶段前 5 个成功的 Value 拟合批次仍冻结 Actor/Critic/消息编码器，
 随后 10 个成功拟合批次将安全惩罚和门控一起从弱到强接入。
@@ -30,7 +31,7 @@ checkpoints/ppo_cbf_vehicle/seed5080868027432654403/reward3.00
 现有的 policy/critic/data 文件已检查存在。第一阶段允许该纯 PPO 初始化没有
 NOD、Safety Value 文件，并从新网络开始学习；其他训练模式仍保留严格的依赖检查。
 阶段末保存 `final_policy.pth`、`final_critic.pth`、`final_nod.pth`、
-`final_safety_value.pth` 和 `final_data.json`，供第二阶段直接加载。
+`final_safety_value.pth` 和 `final_data.json`，供补训加载。
 
 ## 保留的结构与统一的几何
 
@@ -47,8 +48,33 @@ NOD 沿用几何证据与学习误差尺度的路线：固定 `b=0,s=1`，历史
 学习风险注意与方差；`nod_variance_supervision="evidence_error"`，目标来自
 几何证据相对未来缓解监督目标的误差。第二阶段冻结整个 NOD。
 本分支不新增预测头或 PPO beta，也不修改意见动力学。Actor 的消息输入可在
-第二阶段学习使用这些固定特征。Safety Value 保持共享成对网络、物理风险标签、
-非线性多步最大值目标和 MSE；沿用普通初始状态采样。
+第二阶段学习使用这些固定特征。Safety Value 保持共享成对网络、物理风险标签
+和普通初始状态采样。
+
+## Safety Value 补训
+
+第一阶段末五批中，车车约束共观察到 340 个带正风险的有效窗口，其中 170 个
+仍得到非正的 λ 回归目标。244 个当前安全但随后出现风险的窗口中，Value 没有在
+任何窗口给出正预测。这些统计基于原日志的可见轨迹后缀。
+
+补训沿用已有权重，并从第一阶段的确定性采样随机状态继续采样。Value 的 Adam
+状态和拟合计数重新初始化。当前车车、道路和碰撞三类风险各自增加短时目标下界。
+对当前约束 \(h\)，在未来 0.5 s（10 步）的可观测后继中计算
+
+\[
+f_{t,h}=\max_{1\le k\le H_{t,h}}\gamma^k[g_{t+k,h}]_+ .
+\]
+
+\(H_{t,h}\le10\) 取决于轨迹长度、可见性和身份连续性。真实终止的最后一个物理
+后继可计入，后续重置前截断窗口。只在 \(f_{t,h}>0\) 时用
+\(\max(y^\lambda_{t,h}, f_{t,h})\) 修正目标。其他样本使用原来的 λ 目标。
+后继风险只用于构造训练标签，Value 的输入仍为当前观测。
+
+每个有效约束头分别求正目标组和非正目标组的 MSE，双组齐全时权重为
+`0.25 / 0.75`，只有一组时使用该组的均值。再对有有效样本的约束头等权平均，
+保留原 MSE 的 \(1/2\) 系数。第二阶段继续使用同一目标和损失。
+补训日志中的 `*_floor_raised_count` 与 `*_floor_sign_corrected_count` 分别
+记录目标被抬高和由非正转正的样本数。
 
 ## 有界且渐增的 Safety 更新
 
@@ -113,10 +139,24 @@ PPO、预测误差和车身圆近似均不提供无碰撞保证。
 
 ## 执行命令
 
-在项目根目录、现有 `sigmarl-nod` 环境中，依次执行：
+若尚无 `01_auxiliary/final`，在项目根目录先执行：
 
 ```bash
 python main_training.py --method nod --config configs/current/cbf_nod_safety/01_auxiliary.json
+```
+
+完成第一阶段后补训 Value，并用独立种子比较两个 Value：
+
+```bash
+python main_training.py --method nod --config configs/current/cbf_nod_safety/01b_value_refit.json
+python -m scripts.evaluate_cbf_safety_value_refit --seeds 101 202 303
+```
+
+比较脚本冻结原 Actor 和 NOD，在相同轨迹、固定 alpha 下报告正 Value 预警率和
+正屏障残差触发率。两者均分别报告即将违规窗口和完整的未观测到违规窗口。
+缺少完整后继且没有观测到违规的窗口单独计数。对照通过后进入控制微调：
+
+```bash
 python main_training.py --method nod --config configs/current/cbf_nod_safety/02_control.json
 ```
 
@@ -124,6 +164,7 @@ python main_training.py --method nod --config configs/current/cbf_nod_safety/02_
 
 ```text
 checkpoints/nod_cbf_vehicle/seed5080868027432654403/01_auxiliary/
+checkpoints/nod_cbf_vehicle/seed5080868027432654403/01b_value_refit/
 checkpoints/nod_cbf_vehicle/seed5080868027432654403/02_control/
 ```
 
@@ -136,8 +177,15 @@ python main_testing.py --method nod \
 ```
 
 视频位于该目录的 `visualization/intersection_3/envseed101_<reward前缀>/video.mp4`。
-与同种子原 CBF 视频比较车车碰撞、停滞、平均速度及速度变化；训练回报不是安全性或
-平顺性的直接保证。不需要先插入额外校准阶段才能执行这两条训练命令。
+与同种子原 CBF 视频比较车车碰撞、停滞、平均速度及速度变化。
+
+固定 \(\alpha\) 对照与 `02_control` 共用补训后的初始化、训练种子和 70 轮设置。
+保留 NOD 输入与 Safety 更新，关闭意见对车车约束系数的调节，车车 \(\alpha=10\)。
+对照权重保存到独立的 `02_control_fixed_alpha/` 目录。
+
+```bash
+python main_training.py --method nod --config configs/current/cbf_nod_safety/02_control_fixed_alpha.json
+```
 
 训练日志中可查看 `barrier_ramp`、`barrier_weight`、`barrier_raw_positive_mean`、
 `barrier_positive_mean`、`opinion_applied_count`、`opinion_variance_blocked_count`、

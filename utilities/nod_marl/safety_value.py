@@ -55,6 +55,24 @@ def balanced_value_loss(prediction, target, valid, positive_weights, underestima
     return torch.stack(losses).mean() if losses else prediction.sum() * 0.
 
 
+def grouped_value_mse(prediction, target, valid, positive_fraction):
+    """Average heads equally and reserve loss mass for positive targets."""
+    losses = []
+    for _, selection in VALUE_HEADS:
+        mask = valid[..., selection]
+        if not mask.any():
+            continue
+        y = target[..., selection][mask].detach()
+        errors = (prediction[..., selection][mask] - y).square()
+        positive = y > 0
+        if positive.any() and (~positive).any():
+            losses.append(positive_fraction * errors[positive].mean()
+                          + (1 - positive_fraction) * errors[~positive].mean())
+        else:
+            losses.append(errors.mean())
+    return 0.5 * torch.stack(losses).mean() if losses else prediction[valid].sum()
+
+
 @torch.no_grad()
 def value_head_metrics(prediction, target, observed, current_g, valid):
     """Pre-fit diagnostics; observed-safe is only a finite-window proxy."""
@@ -164,6 +182,33 @@ def value_state(td, observation_key, safe_distance, *, local_sensing_range=None,
 def same_entities(left, right):
     return ((left["ego_gen"] == right["ego_gen"])
             & (left["other_gen"] == right["other_gen"]))
+
+
+def connected_successors(current, following, valid, terminal):
+    """Whether two consecutive transitions share the same physical trajectory."""
+    connected = torch.zeros_like(valid)
+    connected[:, :-1] = (
+        valid[:, :-1] & valid[:, 1:] & ~terminal[:, :-1]
+        & (following["ego_gen"][:, :-1] == current["ego_gen"][:, 1:])
+        & (following["other_gen"][:, :-1] == current["other_gen"][:, 1:]))
+    return connected
+
+
+@torch.no_grad()
+def observed_risk_window(current, following, valid, done, gamma, horizon_steps):
+    """Discounted maximum positive physical g in the next H observed states."""
+    if horizon_steps < 1:
+        raise ValueError("The observed risk window must include at least one successor")
+    terminal = done.bool().reshape(*valid.shape[:2], 1, 1)
+    connected = connected_successors(current, following, valid, terminal)[:, :-1]
+    first = torch.where(valid, gamma * following["g"].clamp_min(0), 0.)
+    peak, steps = first, valid.long()
+    for _ in range(1, min(horizon_steps, valid.shape[1])):
+        peak = torch.cat((torch.maximum(first[:, :-1],
+                         torch.where(connected, gamma * peak[:, 1:], 0.)), first[:, -1:]), dim=1)
+        steps = torch.cat((valid[:, :-1].long()
+                          + torch.where(connected, steps[:, 1:], 0), valid[:, -1:].long()), dim=1)
+    return peak, steps
 
 
 def discounted_max_targets(current, following, next_value, done, gamma):
@@ -313,6 +358,10 @@ class SafetyValueManager:
         self.enabled = bool(getattr(parameters, "is_using_safety_value_shadow", False))
         self.parameters, self.observation_key = parameters, observation_key
         self.dgppo = parameters.safety_control_mode == "dgppo"
+        self.observed_floor_steps = (
+            max(1, round(parameters.safety_value_observed_floor_seconds / parameters.dt))
+            if parameters.safety_value_observed_floor_seconds else 0)
+        self.grouped_mse = parameters.safety_value_loss_mode == "grouped_mse"
         self.updates = self.rollouts = self.frames = 0
         self.sampler_state = {"seed": int(parameters.seed or 0) ^ 0x3856414C}
         self.start_buffer_state = None
@@ -357,6 +406,13 @@ class SafetyValueManager:
                                  gae_lambda=parameters.dgppo_lambda, target_tau=None,
                                  features="local_kinematics_no_neighbor_path", mask="sensing_range")
             self.loss_contract = dict(mode="mse", reduction="half_mean_valid", bootstrap="preupdate_model")
+            if self.grouped_mse:
+                self.loss_contract.update(mode="grouped_mse", reduction="half_equal_head_group_mean",
+                    positive_fraction=parameters.safety_value_positive_loss_fraction)
+            if self.observed_floor_steps:
+                self.loss_contract.update(
+                    target_floor="discounted_positive_physical_successors",
+                    target_floor_steps=self.observed_floor_steps)
             self.barrier_contract.update(mode="dgppo", alpha=parameters.dgppo_alpha,
                 eps=parameters.dgppo_eps, weight=parameters.dgppo_weight,
                 schedule=parameters.dgppo_schedule, schedule_iters=parameters.n_iters, dt=parameters.dt,
@@ -492,21 +548,33 @@ class SafetyValueManager:
         if not self.enabled:
             return {}
         current, following = self.state(td), self.state(td.get("next"))
+        done = td.get(("next", "done"))
+        gamma = self.parameters.safety_value_gamma
+        floor_metrics = {}
         with torch.no_grad():
             before = self.model(current)
             next_value = (self.model if self.dgppo else self.target)(following)
             if self.dgppo:
                 from .dgppo import dgppo_targets
                 y, valid, observed, steps = dgppo_targets(
-                    current, following, next_value, td.get(("next", "done")),
-                    self.parameters.safety_value_gamma, self.parameters.dgppo_lambda)
+                    current, following, next_value, done, gamma, self.parameters.dgppo_lambda)
+                if self.observed_floor_steps:
+                    floor, _ = observed_risk_window(
+                        current, following, valid, done, gamma, self.observed_floor_steps)
+                    raised = (floor > 0) & (floor > y)
+                    for name, selection in VALUE_HEADS:
+                        floor_metrics[name + "_floor_raised_count"] = float(raised[..., selection].sum())
+                        floor_metrics[name + "_floor_sign_corrected_count"] = float(
+                            (raised & (y <= 0))[..., selection].sum())
+                    y = torch.where(raised, floor, y)
             else:
                 y, valid, observed, steps = discounted_max_targets(
-                    current, following, next_value, td.get(("next", "done")), self.parameters.safety_value_gamma)
+                    current, following, next_value, done, gamma)
         if not all(torch.isfinite(x).all() for x in (current["pair"], current["node"], y, before)):
             raise ValueError("Non-finite Stage-8A Safety State Value data")
         metrics = {"shadow_only": 1., "actor_updates": 0., "valid_samples": float(valid.sum()),
                    "invalid_ratio": float((~valid).float().mean()), "optimizer_updates": 0.}
+        metrics.update(floor_metrics)
         # All reported errors use pre-fit predictions. Observed suffix max is
         # a finite-window diagnostic, not ground truth for the infinite future.
         metrics.update(value_head_metrics(before, y, observed, current["g"], valid))
@@ -521,6 +589,7 @@ class SafetyValueManager:
         positive_weights = positive_class_weights(y, valid, self.parameters.safety_value_positive_weight_cap)
         balanced = self.parameters.safety_value_loss_mode == "balanced"
         metrics["balanced_loss"] = float(balanced)
+        metrics["grouped_mse"] = float(self.grouped_mse)
         if self.dgppo:
             metrics["dgppo_target"] = 1.
         for (name, _), weight in zip(VALUE_HEADS, positive_weights):
@@ -542,7 +611,10 @@ class SafetyValueManager:
                 if not mask.any():
                     continue
                 pred = self.model({k: v[ids] for k, v in batch.items()})
-                if self.dgppo:
+                if self.grouped_mse:
+                    loss = grouped_value_mse(pred, target[ids], mask,
+                                             self.parameters.safety_value_positive_loss_fraction)
+                elif self.dgppo:
                     loss = 0.5 * F.mse_loss(pred[mask], target[ids][mask])
                 else:
                     loss = (balanced_value_loss(pred, target[ids], mask, positive_weights,
@@ -576,7 +648,7 @@ class SafetyValueManager:
                     start_buffer_state=self.start_buffer_state,
                     barrier_contract=self.barrier_contract, barrier_fit_batches=self.barrier_fit_batches)
 
-    def load_if_available(self, path, *, load_optimizer=False):
+    def load_if_available(self, path, *, load_optimizer=False, continue_sampler=False):
         if not self.enabled:
             return False
         if not Path(path).is_file():
@@ -604,6 +676,7 @@ class SafetyValueManager:
                 # fitted with another loss. Do not silently reuse them.
                 self.optimizer.state.clear()
             self.generator.set_state(checkpoint["generator"].cpu())
+        if load_optimizer or continue_sampler:
             self.sampler_state = checkpoint["sampler_state"]
             self.start_buffer_state = checkpoint.get("start_buffer_state")
         self.last_load_info = "loaded shadow Value; not used for action selection"

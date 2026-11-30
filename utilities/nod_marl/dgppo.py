@@ -7,7 +7,7 @@ Identity masks and observed terminal boundaries adapt it to respawning VMAS cars
 """
 import torch
 
-from .safety_value import same_entities, discounted_max_targets
+from .safety_value import connected_successors, same_entities, discounted_max_targets
 from .barrier import aligned_opinions, aligned_future_lower_bounds
 
 
@@ -100,11 +100,7 @@ def dgppo_targets(current, following, next_value, done, gamma, gae_lambda):
     terminal = done.bool().reshape(*g.shape[:2], 1, 1).expand_as(g)
     valid = (current['valid'] & following['valid'] & same_entities(current, following)
              & torch.isfinite(g) & torch.isfinite(gn) & torch.isfinite(next_value))
-    connected = torch.zeros_like(valid)
-    connected[:, :-1] = (
-        valid[:, :-1] & valid[:, 1:] & ~terminal[:, :-1]
-        & (following['ego_gen'][:, :-1] == current['ego_gen'][:, 1:])
-        & (following['other_gen'][:, :-1] == current['other_gen'][:, 1:]))
+    connected = connected_successors(current, following, valid, terminal)
     lengths = torch.ones_like(g, dtype=torch.long)
     for t in reversed(range(g.shape[1] - 1)):
         lengths[:, t] += torch.where(connected[:, t], lengths[:, t + 1], 0)

@@ -3,7 +3,7 @@ import torch
 
 
 def actor_warmup_frozen(parameters, manager):
-    return (getattr(parameters, 'nod_training_mode', 'joint') == 'auxiliary_only'
+    return (getattr(parameters, 'nod_training_mode', 'joint') in {'auxiliary_only', 'value_only'}
             or (parameters.safety_training_mode == 'finetune'
                 and manager.barrier_fit_batches < parameters.safety_barrier_warmup_batches))
 

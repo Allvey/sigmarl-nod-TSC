@@ -88,7 +88,7 @@ distance reward and a separate local-motion CBF reward, both with NOD/Safety dis
 [the reward comparison setup](docs/current/PPO_SIGMARL160_REWARD.md).
 
 To add NOD and bounded Safety learning to the trained CBF PPO checkpoint, use
-[the isolated 30+70 iteration setup](docs/current/CBF_NOD_SAFETY.md).
+[the auxiliary training, Value refit, and control fine-tuning setup](docs/current/CBF_NOD_SAFETY.md).
 
 `/scenarios/road_traffic.py` defines the RL environment, such as observation function and reward function. Besides, it provides an interactive interface, which also visualizes the environment. To open the interface, simply run this file. You can use `arrow keys` to control agents and use the `tab key` to switch between agents. Adjust the parameter `scenario_type` to choose a scenario. All available scenarios are listed in the variable `SCENARIOS` in `utilities/constants.py`. It is recommended to use the virtual visualization to check if the environment is as expected before training.
 ### Testing

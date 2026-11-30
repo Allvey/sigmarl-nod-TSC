@@ -869,6 +869,8 @@ class Parameters:
         safety_value_num_envs: int = 4,
         safety_value_rollout_steps: int = 64,
         safety_value_loss_mode: str = "balanced",
+        safety_value_observed_floor_seconds: float = 0.0,
+        safety_value_positive_loss_fraction: float = 0.25,
         safety_value_positive_weight_cap: float = 4.0,
         safety_value_underestimate_weight: float = 2.0,
         safety_value_challenging_fraction: float = 0.0,
@@ -1140,6 +1142,8 @@ class Parameters:
         self.safety_value_num_envs = safety_value_num_envs
         self.safety_value_rollout_steps = safety_value_rollout_steps
         self.safety_value_loss_mode = safety_value_loss_mode
+        self.safety_value_observed_floor_seconds = safety_value_observed_floor_seconds
+        self.safety_value_positive_loss_fraction = safety_value_positive_loss_fraction
         self.safety_value_positive_weight_cap = safety_value_positive_weight_cap
         self.safety_value_underestimate_weight = safety_value_underestimate_weight
         self.safety_value_challenging_fraction = safety_value_challenging_fraction
@@ -1193,7 +1197,7 @@ class Parameters:
             raise ValueError("Invalid DGPPO safety parameters")
         if safety_control_mode == "dgppo" and (
                 is_using_safety_critic
-                or safety_value_loss_mode != "mse" or not math.isfinite(dt) or dt <= 0
+                or safety_value_loss_mode not in {"mse", "grouped_mse"} or not math.isfinite(dt) or dt <= 0
                 or dgppo_alpha * dt >= 1 or safety_value_challenging_fraction != 0
                 or is_observe_ref_path_other_agents):
             raise ValueError("DGPPO requires no old Q, MSE, 0 < alpha*dt < 1, and ordinary starts")
@@ -1225,7 +1229,8 @@ class Parameters:
             or nod_label_mode != "future_mitigation"
         ):
             raise ValueError("Future-lower control requires a frozen future-mitigation quantile NOD")
-        if safety_value_loss_mode == "mse" and safety_control_mode != "dgppo":
+        if (safety_value_loss_mode in {"mse", "grouped_mse"} or safety_value_observed_floor_seconds
+                ) and safety_control_mode != "dgppo":
             raise ValueError("MSE Safety Value loss belongs to the DGPPO minimal mode")
         self.safety_barrier_kappa = safety_barrier_kappa
         self.safety_barrier_road_kappa = safety_barrier_road_kappa
@@ -1235,8 +1240,8 @@ class Parameters:
         self.safety_barrier_kappa_min = safety_barrier_kappa_min
         self.safety_barrier_kappa_max = safety_barrier_kappa_max
         self.nod_freeze_training = nod_freeze_training
-        if nod_training_mode not in {"joint", "candidate_only", "auxiliary_only"}:
-            raise ValueError("nod_training_mode must be joint, candidate_only or auxiliary_only")
+        if nod_training_mode not in {"joint", "candidate_only", "auxiliary_only", "value_only"}:
+            raise ValueError("nod_training_mode must be joint, candidate_only, auxiliary_only or value_only")
         if nod_training_mode == "auxiliary_only" and (
                 nod_freeze_training or not is_using_nod_opinion or not is_using_nod_actor
                 or nod_observation_mode != "local_kinematics" or not training_init_checkpoint
@@ -1246,6 +1251,15 @@ class Parameters:
                 or (is_load_model and is_continue_train)):
             raise ValueError("auxiliary_only requires a pinned base Actor, local trainable NOD, "
                              "shadow DGPPO Value and disabled Actor safety updates; start a new run")
+        if nod_training_mode == "value_only" and (
+                not nod_freeze_training or not is_using_nod_opinion or not is_using_nod_actor
+                or nod_observation_mode != "local_kinematics" or not training_init_checkpoint
+                or not is_using_safety_value_shadow or safety_control_mode != "dgppo"
+                or is_using_safety_constraint or is_using_deadlock_critic or is_using_prioritized_marl
+                or nod_evidence_gate_mode != "fixed"
+                or (is_load_model and is_continue_train)):
+            raise ValueError("value_only requires pinned Actor/NOD/Value checkpoints, frozen local NOD "
+                             "and shadow DGPPO Value with Actor safety updates disabled; start a new run")
         if nod_candidate_init_mode not in {"behavior", "scratch"}:
             raise ValueError("nod_candidate_init_mode must be behavior or scratch")
         if nod_candidate_init_mode == "scratch" and nod_training_mode != "candidate_only":
@@ -1283,7 +1297,10 @@ class Parameters:
                 or any(not isinstance(v, int) or v < 1 for v in (
                     safety_value_start_buffer_size, safety_value_start_lookback))):
             raise ValueError("Invalid Stage-8A challenging start configuration")
-        if (safety_value_loss_mode not in {"legacy", "balanced", "mse"}
+        if (safety_value_loss_mode not in {"legacy", "balanced", "mse", "grouped_mse"}
+                or not math.isfinite(safety_value_observed_floor_seconds)
+                or safety_value_observed_floor_seconds < 0
+                or not 0 < safety_value_positive_loss_fraction < 1
                 or any(not math.isfinite(v) or v < 1 for v in (
                     safety_value_positive_weight_cap, safety_value_underestimate_weight))):
             raise ValueError("Invalid Stage-8A Safety Value loss configuration")
