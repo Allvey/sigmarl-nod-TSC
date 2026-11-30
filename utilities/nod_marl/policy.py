@@ -200,6 +200,7 @@ class NODActorInputModule(TensorDictModuleBase):
             NOD_ACTOR_EDGE_CONTEXT_KEY,
             NOD_ACTOR_EDGE_MASK_KEY,
             NOD_OPINION_ACTIVE_KEY,
+            ("agents", "info", "nod_opinion_variance"),
             NOD_FUTURE_LOWER_KEY,
             NOD_FUTURE_LOWER_VALID_KEY,
             NOD_ACTOR_CONTEXT_READY_KEY,
@@ -365,6 +366,11 @@ class NODActorInputModule(TensorDictModuleBase):
                 NOD_ACTOR_EDGE_CONTEXT_KEY, online["edge_context"].detach()
             )
             tensordict.set(NOD_ACTOR_EDGE_MASK_KEY, online["edge_mask"].detach())
+            tensordict.set(
+                ("agents", "info", "nod_opinion_variance"),
+                online.get("opinion_variance", torch.full_like(
+                    online["edge_mask"], torch.inf, dtype=observation.dtype)).detach(),
+            )
             tensordict.set(
                 NOD_OPINION_ACTIVE_KEY,
                 online.get("opinion_active", online["edge_mask"]).detach(),

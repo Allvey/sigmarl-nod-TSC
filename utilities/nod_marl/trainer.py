@@ -354,6 +354,7 @@ class NODOpinionManager:
                 else edge_mask.detach()
             ),
             "opinion": outputs["z"][:, 0].detach(),
+            "opinion_variance": outputs["variance"][:, 0].detach(),
             "risk_attention": outputs["attention"][:, 0].detach(),
             "future_lower_bound": future_lower_bound.detach(),
             "future_lower_valid": future_lower_valid.detach(),

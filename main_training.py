@@ -61,6 +61,14 @@ print(f"[INFO] Vehicle risk: {parameters.vehicle_risk_geometry}; "
       f"rate limits={parameters.control_rate_limits}; "
       f"continuity weight={parameters.control_continuity_weight}")
 if parameters.is_using_nod_opinion:
+    print(f"[INFO] NOD training mode: {parameters.nod_training_mode}")
+    if parameters.nod_training_mode == 'auxiliary_only':
+        print('[INFO] Auxiliary-only: Actor, task Critic and message weights fixed; train NOD and Safety Value')
+    if parameters.safety_control_mode == 'dgppo':
+        print(f"[INFO] Safety penalty: scale={parameters.dgppo_penalty_scale}; "
+              f"cap={parameters.dgppo_penalty_cap}; ramp batches={parameters.dgppo_ramp_batches}; "
+              f"opinion variance limit={parameters.dgppo_opinion_max_variance}; "
+              f"minimum TTC={parameters.dgppo_opinion_min_ttc}s")
     print(f"[INFO] NOD evidence: {parameters.nod_evidence_mode}, "
           f"target={parameters.nod_evidence_target}; variance={parameters.nod_variance_mode}, "
           f"fixed value={parameters.nod_fixed_variance_value}; "

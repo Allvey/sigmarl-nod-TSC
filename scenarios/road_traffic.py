@@ -3064,6 +3064,7 @@ class ScenarioRoadTraffic(BaseScenario):
                     B, 1, device=base_obs.device, dtype=torch.bool
                 ),
                 "nod_actor_message": base_obs.new_zeros(B, nod_message_dim),
+                "nod_opinion_variance": base_obs.new_zeros(B, nod_k_neighbors),
                 "nod_actor_message_attention": base_obs.new_zeros(
                     B, nod_k_neighbors
                 ),

@@ -12,13 +12,37 @@ from .barrier import aligned_opinions, aligned_future_lower_bounds
 
 
 @torch.no_grad()
-def opinion_alpha(td, current, value, *, alpha, span, gain=1.0, deadzone=0.0):
+def opinion_alpha(td, current, value, *, alpha, span, gain=1.0, deadzone=0.0,
+                  max_variance=None, min_ttc=0.0):
     """Adjust only safe, identity-aligned pair heads using pre-action opinions."""
     available, opinions = aligned_opinions(td, current)
     n = opinions.shape[-1]
     g, v = current['g'][..., :n], value[..., :n]
     safe = current['valid'][..., :n] & torch.isfinite(g) & torch.isfinite(v) & (g <= 0) & (v < 0)
-    applied = available & safe & (opinions.abs() > float(deadzone))
+    reliable = torch.ones_like(available)
+    imminent = torch.zeros_like(available)
+    if max_variance is not None or min_ttc > 0:
+        info = td.get(('agents', 'info'), default=None)
+        ids = info.get('nod_neighbor_indices', default=None) if info is not None else None
+        def align_scalar(key, fallback):
+            result = opinions.new_full(opinions.shape, fallback)
+            source = info.get(key, default=None) if info is not None else None
+            if source is not None and ids is not None:
+                if source.shape != ids.shape:
+                    raise ValueError('Opinion guard cache and identities have incompatible shapes')
+                # Align like aligned_opinions, including invalid/duplicate IDs.
+                for index in range(n):
+                    matched = (ids == index)
+                    selected = torch.where(matched, source.detach(), torch.inf).amin(-1)
+                    result[..., index] = torch.where(matched.sum(-1) == 1, selected, fallback)
+            return result
+        if max_variance is not None:
+            variance = align_scalar('nod_opinion_variance', torch.inf)
+            reliable = torch.isfinite(variance) & (variance > 0) & (variance <= max_variance)
+        if min_ttc > 0:
+            ttc = align_scalar('nod_ttc', -torch.inf)
+            imminent = torch.isnan(ttc) | (ttc < min_ttc)
+    applied = available & safe & reliable & ~imminent & (opinions.abs() > float(deadzone))
     mapped_opinions = (gain * opinions).clamp(-1., 1.)
     coefficients = alpha.clone() if isinstance(alpha, torch.Tensor) else torch.full_like(value, alpha)
     pair_base = coefficients[..., :n].clone()
@@ -26,6 +50,7 @@ def opinion_alpha(td, current, value, *, alpha, span, gain=1.0, deadzone=0.0):
         applied, pair_base + span * mapped_opinions, pair_base
     )
     return coefficients, dict(available=available, opinions=opinions, safe=safe, applied=applied,
+                             reliable=reliable, imminent=imminent,
                              mapped_opinions=mapped_opinions)
 
 
@@ -103,7 +128,7 @@ def dgppo_targets(current, following, next_value, done, gamma, gae_lambda):
 
 @torch.no_grad()
 def dgppo_advantage(task, current, following, value, next_value, *, dt, alpha, eps, weight,
-                    task_mode="gated"):
+                    task_mode="gated", penalty_scale=1.0, penalty_cap=None, gate_strength=1.0):
     """Task scaling is resolved upstream; never re-center the mixed advantage."""
     if task_mode not in {"gated", "additive"}:
         raise ValueError("task_mode must be 'gated' or 'additive'")
@@ -118,12 +143,18 @@ def dgppo_advantage(task, current, following, value, next_value, *, dt, alpha, e
     # Missing neighbors cannot erase another known violation. Unknown-only
     # transitions fall back to task PPO and are never labelled certified-safe.
     eligible = complete | violation
-    penalty = torch.where(valid, (delta + eps).clamp_min(0), 0.).amax(-1, keepdim=True)
-    retained_task = task if task_mode == "additive" else torch.where(violation.unsqueeze(-1), 0., task)
+    raw_penalty = torch.where(valid, (delta + eps).clamp_min(0), 0.).amax(-1, keepdim=True)
+    penalty = raw_penalty / penalty_scale
+    if penalty_cap is not None:
+        penalty = penalty.clamp_max(penalty_cap)
+    retention = (torch.ones_like(task) if task_mode == "additive" else
+                 1. - gate_strength * violation.unsqueeze(-1).to(task.dtype))
+    retained_task = retention * task
     mixed = retained_task - weight * penalty
     adjusted = torch.where(eligible.unsqueeze(-1), mixed, task) if weight > 0 else task
     return adjusted.detach(), dict(delta=delta, valid=valid, eligible=eligible,
-                                   penalty=penalty, violation=violation, complete=complete,
+                                   penalty=penalty, raw_penalty=raw_penalty, task_retention=retention,
+                                   violation=violation, complete=complete,
                                    recovery=(value > 0) & valid)
 
 
@@ -137,9 +168,16 @@ def prepare_dgppo_advantage(manager, td, advantage_key):
     ready = enabled and manager.barrier_fit_batches >= p.safety_barrier_warmup_batches
     progress = manager.rollouts / max(p.n_iters, 1)
     weight = p.dgppo_weight * (2 ** (int(progress >= .5) + int(progress >= .75)) if p.dgppo_schedule else 1)
+    ramp_batches = getattr(p, 'dgppo_ramp_batches', 0)
+    ramp = (min(1., max(0., (manager.barrier_fit_batches - p.safety_barrier_warmup_batches + 1)
+                        / ramp_batches)) if ramp_batches else 1.)
+    weight *= ramp
+    penalty_options = dict(penalty_scale=getattr(p, 'dgppo_penalty_scale', 1.),
+                           penalty_cap=getattr(p, 'dgppo_penalty_cap', None), gate_strength=ramp)
     metrics = dict(barrier_enabled=float(enabled), barrier_ready=float(ready), barrier_active=0.,
                    barrier_dgppo=1., barrier_weight=weight, barrier_fit_batches=manager.barrier_fit_batches,
                    barrier_task_additive=float(p.dgppo_task_mode == "additive"),
+                   barrier_ramp=ramp, barrier_penalty_scale=penalty_options['penalty_scale'],
                    road_alpha_safe=p.dgppo_road_alpha_safe,
                    road_alpha_recovery=p.dgppo_road_alpha_recovery)
     opinion_mode = getattr(p, 'dgppo_opinion_alpha', False)
@@ -152,7 +190,8 @@ def prepare_dgppo_advantage(manager, td, advantage_key):
             'opinion_c_delta_abs', 'opinion_pair_flip_rate', 'opinion_agent_flip_rate',
             'opinion_advantage_delta_abs', 'opinion_advantage_changed_count',
             'opinion_advantage_changed_rate', 'opinion_mapped_z_mean',
-            'opinion_alpha_saturation_rate'], 0.))
+            'opinion_alpha_saturation_rate', 'opinion_applied_count',
+            'opinion_variance_blocked_count', 'opinion_imminent_blocked_count'], 0.))
     # Use the same task scaling in task-only, warmup and constrained runs.
     # Original PPO uses raw GAE; current keeps the existing time normalization.
     task = raw_task if p.ppo_training_profile == 'original' else (
@@ -183,11 +222,13 @@ def prepare_dgppo_advantage(manager, td, advantage_key):
         else:
             alpha, opinion_info = opinion_alpha(td, current, value, alpha=alpha,
                                                 span=p.dgppo_alpha_span, gain=p.dgppo_alpha_gain,
-                                                deadzone=p.dgppo_opinion_deadzone)
+                                                deadzone=p.dgppo_opinion_deadzone,
+                                                max_variance=getattr(p, 'dgppo_opinion_max_variance', None),
+                                                min_ttc=getattr(p, 'dgppo_opinion_min_ttc', 0.))
     # Scaling has already been applied above; do not normalize the mixed result.
     adjusted, info = dgppo_advantage(task, current, following, value, nxt,
                                     dt=p.dt, alpha=alpha, eps=p.dgppo_eps, weight=weight,
-                                    task_mode=p.dgppo_task_mode)
+                                    task_mode=p.dgppo_task_mode, **penalty_options)
     td.set(advantage_key, adjusted)
     td.set(('agents', 'barrier_violation_mask'), info['violation'].unsqueeze(-1))
     def mean(x):
@@ -197,7 +238,7 @@ def prepare_dgppo_advantage(manager, td, advantage_key):
         # of opinions, including suppression by a dominant road/collision head.
         fixed, fixed_info = dgppo_advantage(
             task, current, following, value, nxt, dt=p.dt, alpha=fixed_alpha,
-            eps=p.dgppo_eps, weight=weight, task_mode=p.dgppo_task_mode)
+            eps=p.dgppo_eps, weight=weight, task_mode=p.dgppo_task_mode, **penalty_options)
         n = opinion_info['opinions'].shape[-1]
         pair = info['valid'][..., :n] & info['eligible'].unsqueeze(-1) & opinion_info['safe']
         available = pair & opinion_info['available']
@@ -227,6 +268,11 @@ def prepare_dgppo_advantage(manager, td, advantage_key):
                 future_lower_applied_count=float((opinion_info['applied'] & pair).sum()),
                 future_lower_mean=mean(opinion_info['lower_bounds'][available]),
             )
+        else:
+            metrics.update(
+                opinion_applied_count=float((opinion_info['applied'] & pair).sum()),
+                opinion_variance_blocked_count=float((available & ~opinion_info['reliable']).sum()),
+                opinion_imminent_blocked_count=float((available & opinion_info['imminent']).sum()))
     metrics.update(barrier_active=float(bool((adjusted != raw_task).any())),
                    barrier_eligible_count=float(info['eligible'].sum()),
                    barrier_fallback_count=float((~info['eligible']).sum()),
@@ -234,9 +280,9 @@ def prepare_dgppo_advantage(manager, td, advantage_key):
                    barrier_unsafe_count=float(info['violation'].sum()),
                    barrier_unsafe_positive_advantage_rate=mean((adjusted.squeeze(-1) > 0)[info['violation']]),
                    barrier_positive_mean=mean(info['penalty'][info['eligible']]),
+                   barrier_raw_positive_mean=mean(info['raw_penalty'][info['eligible']]),
                    barrier_advantage_delta_abs=mean((adjusted - raw_task).abs()),
                    barrier_task_retention_mean=mean(
-                       (torch.ones_like(info['violation']) if p.dgppo_task_mode == "additive"
-                        else ~info['violation'])[info['eligible']]),
+                       info['task_retention'].squeeze(-1)[info['eligible']]),
                    barrier_observed_violation_count=float((following['valid'] & (following['g'] > 0)).sum()))
     return metrics

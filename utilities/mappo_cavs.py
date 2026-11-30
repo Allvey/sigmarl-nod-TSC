@@ -591,7 +591,8 @@ def mappo_cavs(parameters: Parameters):
         if os.path.realpath(os.path.dirname(prefix)) == os.path.realpath(parameters.where_to_save):
             raise ValueError('Training initialization must use a separate output directory')
         local_nod = nod_manager.enabled and parameters.nod_observation_mode == 'local_kinematics'
-        required_suffixes = ('policy', 'critic', 'safety_value') + (
+        auxiliary_only = parameters.nod_training_mode == 'auxiliary_only'
+        required_suffixes = ('policy', 'critic') + (() if auxiliary_only else ('safety_value',)) + (
             ('nod',) if nod_manager.enabled and not control_nod_path
             and (not local_nod or parameters.nod_freeze_training) else ())
         for suffix in required_suffixes:
@@ -600,6 +601,9 @@ def mappo_cavs(parameters: Parameters):
         policy_load = _load_policy_checkpoint(prefix + '_policy.pth', policy, parameters,
                                              actor_base_observation_dim=actor_base_observation_dim,
                                              use_nod_actor=use_nod_actor)
+        if auxiliary_only and policy_load != 'migrated':
+            raise ValueError('Auxiliary-only initialization requires a base-observation-only Actor; '
+                             'zero new input columns preserve its behavior while NOD learns')
         critic.load_state_dict(torch.load(prefix + '_critic.pth', map_location=parameters.device))
         _load_nod_if_available(
             control_nod_path or prefix + '_nod.pth', nod_manager, parameters,
@@ -608,7 +612,10 @@ def mappo_cavs(parameters: Parameters):
         _bind_frozen_nod(nod_manager, safety_value_manager, parameters)
         safety_manager.load_if_available(prefix + '_safety_critic.pth', load_optimizer=True)
         finetune = parameters.safety_training_mode == 'finetune'
-        if not safety_value_manager.load_if_available(prefix + '_safety_value.pth', load_optimizer=not finetune):
+        value_path = prefix + '_safety_value.pth'
+        if auxiliary_only and not os.path.isfile(value_path):
+            print('[INFO] Auxiliary-only: fresh Safety Value; base Actor/Critic/messages fixed')
+        elif not safety_value_manager.load_if_available(value_path, load_optimizer=not finetune):
             raise ValueError('Training initialization requires a compatible Safety Value checkpoint')
         if finetune:
             safety_value_manager.updates = safety_value_manager.rollouts = safety_value_manager.frames = 0
@@ -746,6 +753,7 @@ def mappo_cavs(parameters: Parameters):
                 priority_module.critic.load_state_dict(torch.load(PATH_PRIORITY_CRITIC))
 
     candidate_only = getattr(parameters, "nod_training_mode", "joint") == "candidate_only"
+    auxiliary_only = parameters.nod_training_mode == 'auxiliary_only'
     if parameters.nod_freeze_training:
         _bind_frozen_nod(nod_manager, safety_value_manager, parameters)
         print('[INFO] NOD weights frozen; online opinions continue evolving')
@@ -998,6 +1006,8 @@ def mappo_cavs(parameters: Parameters):
             kl_last = kl_max = 0.
             if finetune:
                 barrier_metrics['finetune_actor_frozen'] = float(freeze_actor)
+            if auxiliary_only:
+                barrier_metrics['auxiliary_only_actor_frozen'] = float(freeze_actor)
             gate_only = bool(gate_parameters and not freeze_actor
                              and finetune_actor_batches < parameters.nod_evidence_gate_only_iters)
             scored_snapshot = None
@@ -1442,7 +1452,7 @@ def mappo_cavs(parameters: Parameters):
             # env.scenario.iter = pbar.n # A way to pass the information from the training algorithm to the environment
 
             # Do not select an unchanged warmup Actor as the best fine-tuned model.
-            if parameters.is_save_intermediate_model and not (finetune and freeze_actor):
+            if parameters.is_save_intermediate_model and not auxiliary_only and not (finetune and freeze_actor):
                 # Update the current mean episode reward
                 parameters.episode_reward_mean_current = episode_reward_mean
                 save_data.episode_reward_mean_list = episode_reward_mean_list
@@ -1600,7 +1610,7 @@ def mappo_cavs(parameters: Parameters):
         if shadow_sampler:
             shadow_sampler.close()
 
-    if candidate_only:
+    if candidate_only or auxiliary_only:
         # Candidate quality is independent of the frozen behavior reward, so
         # keep the complete diagnostics without selecting NOD by that reward.
         save_data.episode_reward_mean_list = episode_reward_mean_list
@@ -1614,6 +1624,9 @@ def mappo_cavs(parameters: Parameters):
         if episode_reward_mean_list:
             parameters.episode_reward_mean_current = episode_reward_mean_list[-1]
         save(parameters=parameters, save_data=save_data)
+        if auxiliary_only:
+            with open(parameters.where_to_save + 'final_data.json', 'w') as handle:
+                json.dump(save_data.to_dict(), handle, indent=4)
 
     # Save the final model
     torch.save(policy.state_dict(), parameters.where_to_save + "final_policy.pth")

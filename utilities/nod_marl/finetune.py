@@ -3,8 +3,9 @@ import torch
 
 
 def actor_warmup_frozen(parameters, manager):
-    return (parameters.safety_training_mode == 'finetune'
-            and manager.barrier_fit_batches < parameters.safety_barrier_warmup_batches)
+    return (getattr(parameters, 'nod_training_mode', 'joint') == 'auxiliary_only'
+            or (parameters.safety_training_mode == 'finetune'
+                and manager.barrier_fit_batches < parameters.safety_barrier_warmup_batches))
 
 
 @torch.no_grad()

@@ -883,12 +883,17 @@ class Parameters:
         dgppo_alpha_span: float = 5.0,
         dgppo_alpha_gain: float = 1.0,
         dgppo_opinion_deadzone: float = 0.0,
+        dgppo_opinion_max_variance: Optional[float] = None,
+        dgppo_opinion_min_ttc: float = 0.0,
         nod_actor_opinion_mode: str = "online",
         dgppo_road_alpha_safe: float = None,
         dgppo_road_alpha_recovery: float = None,
         dgppo_eps: float = 0.01,
         dgppo_weight: float = 1.0,
         dgppo_schedule: bool = True,
+        dgppo_penalty_scale: float = 1.0,
+        dgppo_penalty_cap: Optional[float] = None,
+        dgppo_ramp_batches: int = 0,
         safety_barrier_kappa: float = 0.05,
         safety_barrier_road_kappa: float = 0.05,
         safety_barrier_nu: float = 1.0,
@@ -1150,6 +1155,13 @@ class Parameters:
         self.dgppo_alpha_span = dgppo_alpha_span
         self.dgppo_alpha_gain = dgppo_alpha_gain
         self.dgppo_opinion_deadzone = dgppo_opinion_deadzone
+        if (dgppo_opinion_max_variance is not None and (
+                not math.isfinite(dgppo_opinion_max_variance) or dgppo_opinion_max_variance <= 0)):
+            raise ValueError("Opinion variance limit must be positive and finite")
+        if not math.isfinite(dgppo_opinion_min_ttc) or dgppo_opinion_min_ttc < 0:
+            raise ValueError("Opinion minimum TTC must be nonnegative and finite")
+        self.dgppo_opinion_max_variance = dgppo_opinion_max_variance
+        self.dgppo_opinion_min_ttc = dgppo_opinion_min_ttc
         if nod_actor_opinion_mode not in {"online", "neutral"}:
             raise ValueError("nod_actor_opinion_mode must be online or neutral")
         if nod_actor_opinion_mode == "neutral" and not dgppo_nod:
@@ -1166,6 +1178,14 @@ class Parameters:
         self.dgppo_eps = dgppo_eps
         self.dgppo_weight = dgppo_weight
         self.dgppo_schedule = dgppo_schedule
+        if (not math.isfinite(dgppo_penalty_scale) or dgppo_penalty_scale <= 0
+                or (dgppo_penalty_cap is not None and (
+                    not math.isfinite(dgppo_penalty_cap) or dgppo_penalty_cap <= 0))
+                or type(dgppo_ramp_batches) is not int or dgppo_ramp_batches < 0):
+            raise ValueError("Invalid bounded DGPPO penalty or ramp parameters")
+        self.dgppo_penalty_scale = dgppo_penalty_scale
+        self.dgppo_penalty_cap = dgppo_penalty_cap
+        self.dgppo_ramp_batches = dgppo_ramp_batches
         if (not 0 <= dgppo_lambda <= 1 or not math.isfinite(dgppo_alpha) or dgppo_alpha <= 0
                 or not math.isfinite(dgppo_eps) or dgppo_eps < 0
                 or not math.isfinite(dgppo_weight) or dgppo_weight < 0
@@ -1215,8 +1235,17 @@ class Parameters:
         self.safety_barrier_kappa_min = safety_barrier_kappa_min
         self.safety_barrier_kappa_max = safety_barrier_kappa_max
         self.nod_freeze_training = nod_freeze_training
-        if nod_training_mode not in {"joint", "candidate_only"}:
-            raise ValueError("nod_training_mode must be joint or candidate_only")
+        if nod_training_mode not in {"joint", "candidate_only", "auxiliary_only"}:
+            raise ValueError("nod_training_mode must be joint, candidate_only or auxiliary_only")
+        if nod_training_mode == "auxiliary_only" and (
+                nod_freeze_training or not is_using_nod_opinion or not is_using_nod_actor
+                or nod_observation_mode != "local_kinematics" or not training_init_checkpoint
+                or not is_using_safety_value_shadow or safety_control_mode != "dgppo"
+                or is_using_safety_constraint or is_using_prioritized_marl
+                or nod_evidence_gate_mode != "fixed"
+                or (is_load_model and is_continue_train)):
+            raise ValueError("auxiliary_only requires a pinned base Actor, local trainable NOD, "
+                             "shadow DGPPO Value and disabled Actor safety updates; start a new run")
         if nod_candidate_init_mode not in {"behavior", "scratch"}:
             raise ValueError("nod_candidate_init_mode must be behavior or scratch")
         if nod_candidate_init_mode == "scratch" and nod_training_mode != "candidate_only":
@@ -1403,11 +1432,12 @@ class Parameters:
                 or training_checkpoint_interval < 0):
             raise ValueError("training_checkpoint_interval must be a nonnegative integer")
         if training_checkpoint_preupdate and not (
-            nod_evidence_gate_mode == "ppo" and nod_evidence_gate_target == "attention"
+            ((nod_evidence_gate_mode == "ppo" and nod_evidence_gate_target == "attention")
+             or (nod_evidence_gate_mode == "fixed" and dgppo_nod and nod_training_mode == "joint"))
             and nod_freeze_training and safety_training_mode == "finetune"
             and is_save_intermediate_model and not is_continue_train
         ):
-            raise ValueError("Scored pre-update checkpoints require a fresh shared-A fine-tuning branch with frozen NOD and intermediate saving")
+            raise ValueError("Scored pre-update checkpoints require fresh fixed-NOD or shared-A fine-tuning with intermediate saving")
         if training_checkpoint_interval and not training_checkpoint_preupdate:
             raise ValueError("Periodic scored checkpoints require pre-update checkpoint alignment")
         self.training_checkpoint_preupdate = training_checkpoint_preupdate

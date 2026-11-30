@@ -362,6 +362,13 @@ class SafetyValueManager:
                 schedule=parameters.dgppo_schedule, schedule_iters=parameters.n_iters, dt=parameters.dt,
                 recovery="positive_value_contraction", advantage="feasible_task_minus_risk_rate",
                 normalization="per_env_agent_time_including_warmup", partial_successor="known_violation_retained")
+            if (parameters.dgppo_penalty_scale != 1.0 or parameters.dgppo_penalty_cap is not None
+                    or parameters.dgppo_ramp_batches):
+                self.barrier_contract.update(
+                    penalty_scale=parameters.dgppo_penalty_scale,
+                    penalty_cap=parameters.dgppo_penalty_cap,
+                    ramp_batches=parameters.dgppo_ramp_batches,
+                    ramp_rule="linear_after_value_warmup_weight_and_task_gate")
             if (parameters.dgppo_road_alpha_safe != parameters.dgppo_alpha
                     or parameters.dgppo_road_alpha_recovery != parameters.dgppo_alpha):
                 self.barrier_contract.update(
@@ -413,6 +420,11 @@ class SafetyValueManager:
                         opinion_deadzone=parameters.dgppo_opinion_deadzone,
                         deadzone_fallback="fixed_alpha",
                     )
+                if parameters.dgppo_opinion_max_variance is not None or parameters.dgppo_opinion_min_ttc:
+                    self.barrier_contract.update(
+                        opinion_max_variance=parameters.dgppo_opinion_max_variance,
+                        opinion_min_ttc=parameters.dgppo_opinion_min_ttc,
+                        guard_fallback="fixed_alpha_missing_unreliable_or_imminent")
         if parameters.safety_training_mode == 'finetune':
             self.barrier_contract.update(safety_training_mode='finetune',
                                          actor_warmup='frozen_until_value_fit_batches',
@@ -441,6 +453,12 @@ class SafetyValueManager:
         self.model = self.target = self.optimizer = None
         if parameters.reward_profile != "legacy":
             self.contract["reward_profile"] = parameters.reward_profile
+        if parameters.reward_profile == "cbf_vehicle":
+            self.contract["cbf_reward"] = dict(
+                alpha=parameters.cbf_reward_alpha, normalizer=parameters.cbf_reward_normalizer,
+                lookahead=parameters.cbf_reward_lookahead, weight=parameters.cbf_reward_vehicle_weight,
+                circle_count=parameters.vehicle_circle_count,
+                clearance_buffer=parameters.vehicle_clearance_buffer)
         from .vehicle_geometry import geometry_contract
         footprint = geometry_contract(parameters)
         if footprint is not None:
