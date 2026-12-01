@@ -5,6 +5,11 @@ method, reusable repository details, or an earlier experiment.
 
 ## Current method
 
+- [ACTION_ENVELOPE_STEP3.md](current/ACTION_ENVELOPE_STEP3.md): testing-only A1
+  action correction v3, full bicycle/VMAS execution prediction, guarded risk recovery,
+  bounded steering and direction-preserving corrections, next-tick road checks,
+  trajectory overlays and contact/prediction-error logs.
+
 - [ACTION_ENVELOPE_STEP2.md](current/ACTION_ENVELOPE_STEP2.md): held-bicycle
   trajectory feasible set, exact nominal-action retention, nearest certified
   grid-action selection and explicit no-action failure diagnostics; fixed rho=0.

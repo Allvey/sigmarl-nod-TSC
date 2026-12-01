@@ -3874,6 +3874,9 @@ class ScenarioRoadTraffic(BaseScenario):
             geom.set_color(*Color.black100)
             geoms.append(geom)
 
+        envelope = getattr(self, "testing_action_envelope", None)
+        if envelope is not None:
+            geoms.extend(envelope.render_geoms(env_index))
         return geoms
 
 

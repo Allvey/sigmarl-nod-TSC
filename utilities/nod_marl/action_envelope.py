@@ -49,10 +49,15 @@ def bicycle_derivative(state, action, *, l_f, l_r):
 
 def circle_kinematics(state, action, geometry, *, l_f, l_r):
     """World circle centers, instantaneous velocities and common circle radius."""
-    offsets, radius = circle_offsets(state[..., 2], geometry)
     derivative = bicycle_derivative(state, action, l_f=l_f, l_r=l_r)
+    return circle_twist_kinematics(state, derivative, geometry)
+
+
+def circle_twist_kinematics(state, twist, geometry):
+    """Circle velocities from observed world translation and yaw rate."""
+    offsets, radius = circle_offsets(state[..., 2], geometry)
     tangent = torch.stack((-offsets[..., 1], offsets[..., 0]), -1)
-    velocities = derivative[..., None, :2] + derivative[..., None, 2:3] * tangent
+    velocities = twist[..., None, :2] + twist[..., None, 2:3] * tangent
     centers = state[..., None, :2] + offsets
     return centers, velocities, radius
 
@@ -176,11 +181,20 @@ def held_action_rollout(state, action, times, *, l_f, l_r):
     environment rollout: no contact dynamics, actuator slew or replanning.
     """
     derivative = bicycle_derivative(state, action, l_f=l_f, l_r=l_r)
-    angle = derivative[..., 2, None] * times
+    return held_twist_rollout(state, derivative, times)
+
+
+def held_twist_rollout(state, twist, times):
+    """Constant body twist, specified by initial world (vx,vy) and yaw rate.
+
+    This observable-motion extrapolation needs no neighbor action or route.
+    Translation rotates with the heading; omega=0 gives constant world velocity.
+    """
+    angle = twist[..., 2, None] * times
     # sinc has a stable zero-curvature limit; torch.sinc(x) = sin(pi*x)/(pi*x).
     factor = times * torch.sinc(angle / (2 * math.pi))
     c, s = (angle / 2).cos(), (angle / 2).sin()
-    vx, vy = derivative[..., 0, None], derivative[..., 1, None]
+    vx, vy = twist[..., 0, None], twist[..., 1, None]
     x = state[..., 0, None] + factor * (vx * c - vy * s)
     y = state[..., 1, None] + factor * (vx * s + vy * c)
     yaw = state[..., 2, None] + angle
@@ -188,7 +202,7 @@ def held_action_rollout(state, action, times, *, l_f, l_r):
 
 
 def swept_clearance(ego_state, actions, neighbor_states, neighbor_actions,
-                    geometry, *, l_f, l_r, horizon=1., substep=.02):
+                    geometry, *, l_f, l_r, horizon=1., substep=.02, neighbor_twist=None):
     """Buffered circle clearance over held-control bicycle arcs.
 
     A segment's exact linear-interpolation minimum is reduced by
@@ -197,11 +211,19 @@ def swept_clearance(ego_state, actions, neighbor_states, neighbor_actions,
     conservative continuous-time clearance under the held-action model.
     ``sampled`` < 0 proves a model collision; lower_bound < 0 alone may simply
     mean that the check was inconclusive. All values include t=0 and the buffer.
+    Supply ``neighbor_twist=[N,3]`` and ``neighbor_actions=None`` for observed
+    constant-body-twist extrapolation instead of known neighbor held controls.
     """
     _validate_geometry(geometry)
     if not (math.isfinite(horizon) and math.isfinite(substep) and horizon > 0 and substep > 0):
         raise ValueError("horizon and substep must be finite and positive")
-    for value in (ego_state, actions, neighbor_states, neighbor_actions):
+    if neighbor_twist is None:
+        if neighbor_actions is None or neighbor_actions.shape != (neighbor_states.shape[0], 2):
+            raise ValueError('Expected neighbor actions [N,2] or observed twist [N,3]')
+    elif neighbor_twist.shape != neighbor_states.shape:
+        raise ValueError('Expected observed neighbor twist [N,3]')
+    motion = neighbor_actions if neighbor_twist is None else neighbor_twist
+    for value in (ego_state, actions, neighbor_states, motion):
         _finite(value, "State/action")
     if neighbor_states.shape[0] == 0:
         inf = torch.full(actions.shape[:-1], torch.inf, dtype=actions.dtype, device=actions.device)
@@ -210,11 +232,13 @@ def swept_clearance(ego_state, actions, neighbor_states, neighbor_actions,
     times = torch.linspace(0., horizon, intervals + 1, dtype=actions.dtype, device=actions.device)
     kwargs = dict(l_f=l_f, l_r=l_r)
     ego_path = held_action_rollout(ego_state, actions, times, **kwargs)
-    neighbor_path = held_action_rollout(neighbor_states, neighbor_actions, times, **kwargs)
+    other_twist = (bicycle_derivative(neighbor_states, neighbor_actions, **kwargs)
+                   if neighbor_twist is None else neighbor_twist)
+    neighbor_path = held_twist_rollout(neighbor_states, other_twist, times)
     ego_centers, _, radius = circle_kinematics(
         ego_path, actions[..., None, :], geometry, **kwargs)
-    other_centers, _, _ = circle_kinematics(
-        neighbor_path, neighbor_actions[:, None, :], geometry, **kwargs)
+    other_offsets, _ = circle_offsets(neighbor_path[..., 2], geometry)
+    other_centers = neighbor_path[..., None, :2] + other_offsets
     relative = (other_centers[... , None, :, :]  # [N,T,1,K,2]
                 - ego_centers[..., None, :, :, None, :])  # [...,N,T,K,K,2]
     start = relative[..., :-1, :, :, :]
@@ -222,9 +246,9 @@ def swept_clearance(ego_state, actions, neighbor_states, neighbor_actions,
     fraction = (-(start * change).sum(-1) / change.square().sum(-1).clamp_min(1e-24)).clamp(0, 1)
     chord_distance = (start + fraction[..., None] * change).norm(dim=-1)
     _, ego_velocity, _ = circle_kinematics(ego_state, actions, geometry, **kwargs)
-    _, neighbor_velocity, _ = circle_kinematics(neighbor_states, neighbor_actions, geometry, **kwargs)
+    _, neighbor_velocity, _ = circle_twist_kinematics(neighbor_states, other_twist, geometry)
     ego_m = bicycle_derivative(ego_state, actions, **kwargs)[..., 2].abs()[..., None] * ego_velocity.norm(dim=-1)
-    other_m = bicycle_derivative(neighbor_states, neighbor_actions, **kwargs)[..., 2].abs()[:, None] * neighbor_velocity.norm(dim=-1)
+    other_m = other_twist[..., 2].abs()[:, None] * neighbor_velocity.norm(dim=-1)
     relative_m = ego_m[..., None, :, None] + other_m[:, None, :]
     error = relative_m[..., :, None, :, :] * (horizon / intervals) ** 2 / 8
     threshold = 2 * radius + geometry["buffer"]
@@ -261,7 +285,7 @@ class TrajectoryActionSet:
     """
     ego_state: torch.Tensor
     neighbor_states: torch.Tensor
-    neighbor_actions: torch.Tensor
+    neighbor_actions: Optional[torch.Tensor]
     candidates: torch.Tensor
     geometry: dict
     action_low: torch.Tensor
@@ -275,6 +299,7 @@ class TrajectoryActionSet:
     l_r: float
     horizon: float
     substep: float
+    neighbor_twist: Optional[torch.Tensor] = None
 
     def within_bounds(self, actions):
         return ((actions >= self.action_low) & (actions <= self.action_high)).all(-1)
@@ -288,7 +313,8 @@ class TrajectoryActionSet:
         return -swept_clearance(
             self.ego_state, actions, self.neighbor_states, self.neighbor_actions,
             self.geometry, l_f=self.l_f, l_r=self.l_r,
-            horizon=self.horizon, substep=self.substep)['lower_bound']
+            horizon=self.horizon, substep=self.substep,
+            neighbor_twist=self.neighbor_twist)['lower_bound']
 
     def violation(self, actions):
         return self.signed_constraint(actions).clamp_min(0)
@@ -344,20 +370,24 @@ class TrajectoryActionSet:
 
 def build_trajectory_action_set(ego_state, neighbor_states, neighbor_actions,
                                 candidates, geometry, *, action_low, action_high,
-                                l_f, l_r, horizon=1., substep=.02, chunk_size=512):
+                                l_f, l_r, horizon=1., substep=.02, chunk_size=512,
+                                neighbor_twist=None):
     """Evaluate a bounded candidate grid with the continuous-time arc lower bound.
 
     Uses the existing circle cover and exact bicycle rollout. Each constraint
-    includes all observed neighbors and their fixed reference controls. Strict
+    includes all supplied neighbors, with held controls or observed twists. Strict
     d_lower>=0 is used: no negative clearance tolerance is silently accepted.
     """
     _validate_geometry(geometry)
     if (ego_state.shape != (3,) or neighbor_states.ndim != 2 or neighbor_states.shape[1] != 3
-            or neighbor_actions.shape != (neighbor_states.shape[0], 2)
+            or (neighbor_twist is None and (neighbor_actions is None or
+                neighbor_actions.shape != (neighbor_states.shape[0], 2)))
+            or (neighbor_twist is not None and neighbor_twist.shape != neighbor_states.shape)
             or candidates.ndim != 2 or candidates.shape[1] != 2
             or action_low.shape != (2,) or action_high.shape != (2,) or chunk_size < 1):
         raise ValueError('Expected ego [3], neighbors [N,3]/[N,2], grid [M,2], bounds [2]')
-    for value in (ego_state, neighbor_states, neighbor_actions, candidates, action_low, action_high):
+    for value in (ego_state, neighbor_states, candidates, action_low, action_high,
+                  neighbor_actions if neighbor_twist is None else neighbor_twist):
         _finite(value, 'State, action grid and bounds')
     if ((action_low >= action_high).any()
             or action_low[1] <= -math.pi / 2 or action_high[1] >= math.pi / 2):
@@ -366,11 +396,14 @@ def build_trajectory_action_set(ego_state, neighbor_states, neighbor_actions,
     bicycle_derivative(ego_state, action_low, l_f=l_f, l_r=l_r)
     if not (horizon > 0 and substep > 0 and math.isfinite(horizon + substep)):
         raise ValueError('horizon and substep must be finite and positive')
-    ego_state, neighbor_states, neighbor_actions, candidates, action_low, action_high = (
+    ego_state, neighbor_states, candidates, action_low, action_high = (
         value.detach().clone() for value in
-        (ego_state, neighbor_states, neighbor_actions, candidates, action_low, action_high))
+        (ego_state, neighbor_states, candidates, action_low, action_high))
+    neighbor_actions = neighbor_actions.detach().clone() if neighbor_actions is not None else None
+    neighbor_twist = neighbor_twist.detach().clone() if neighbor_twist is not None else None
     checks = [swept_clearance(ego_state, part, neighbor_states, neighbor_actions, geometry,
-                             l_f=l_f, l_r=l_r, horizon=horizon, substep=substep)
+                             l_f=l_f, l_r=l_r, horizon=horizon, substep=substep,
+                             neighbor_twist=neighbor_twist)
               for part in candidates.split(chunk_size) if part.shape[0]]
     lower = torch.cat([check['lower_bound'] for check in checks]) if checks else candidates.new_empty(0)
     sampled = torch.cat([check['sampled'] for check in checks]) if checks else candidates.new_empty(0)
@@ -382,4 +415,4 @@ def build_trajectory_action_set(ego_state, neighbor_states, neighbor_actions,
     return TrajectoryActionSet(ego_state, neighbor_states, neighbor_actions, candidates,
                                dict(geometry), action_low, action_high, cost_scale,
                                lower, sampled, bounded & (lower >= 0), initial,
-                               l_f, l_r, horizon, substep)
+                               l_f, l_r, horizon, substep, neighbor_twist)

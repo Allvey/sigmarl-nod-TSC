@@ -24,6 +24,7 @@ from utilities.testing_rule_coordinator import CONTROLLER_VERSION
 from utilities.testing_evaluation import rule_run_name, summarize_rule_run
 from utilities.sota_evaluation import select_best_checkpoint
 from utilities.testing_baseline import configure_sigmarl_visualization, restore_original_actor_distribution
+from utilities.testing_action_envelope import TestingActionEnvelopePolicy, ENVELOPE_VERSION
 
 parser = argparse.ArgumentParser(description="Visualize NOD, task-only PPO or SigmaRL in one or more scenarios.")
 parser.add_argument("--method", choices=("nod", "ppo", "sigmarl"), default="nod")
@@ -42,6 +43,11 @@ parser.add_argument("--max-steps", type=int, default=1200)
 parser.add_argument("--no-video", action="store_true")
 parser.add_argument("--no-speed-print", action="store_true")
 parser.add_argument("--no-realtime", action="store_true")
+parser.add_argument("--action-envelope", action="store_true",
+                    help="Testing only: correct A1 after the original policy; fixed rho=0.")
+parser.add_argument("--envelope-horizon", type=float, default=1.)
+parser.add_argument("--envelope-speed-count", type=int, default=21)
+parser.add_argument("--envelope-steering-count", type=int, default=41)
 args = parser.parse_args()
 if args.model_path is None:
     args.model_path = {
@@ -57,6 +63,13 @@ if args.rule_assignment_seed < 0:
     parser.error("--rule-assignment-seed must be non-negative")
 if not 0 <= args.rule_fraction <= 1:
     parser.error("--rule-fraction must be between 0 and 1")
+if args.action_envelope and args.rule_fraction == 1:
+    parser.error("--action-envelope requires A1 to be Actor-controlled (--rule-fraction < 1)")
+if not 0 < args.envelope_horizon < float('inf'):
+    parser.error("--envelope-horizon must be finite and positive")
+if any(count < 3 or count % 2 != 1 for count in
+       (args.envelope_speed_count, args.envelope_steering_count)):
+    parser.error("Envelope grid counts must be odd and >= 3")
 if args.scenarios:
     if len(set(args.scenarios)) != len(args.scenarios):
         parser.error("--scenarios must not contain duplicates")
@@ -67,7 +80,10 @@ if args.scenarios:
                    "--rule-assignment-seed", str(args.rule_assignment_seed)]
         if args.env_seed is not None:
             command += ["--env-seed", str(args.env_seed)]
-        for flag in ("no_video", "no_speed_print", "no_realtime", "stochastic_actions"):
+        command += ["--envelope-horizon", str(args.envelope_horizon),
+                    "--envelope-speed-count", str(args.envelope_speed_count),
+                    "--envelope-steering-count", str(args.envelope_steering_count)]
+        for flag in ("no_video", "no_speed_print", "no_realtime", "stochastic_actions", "action_envelope"):
             if getattr(args, flag):
                 command.append("--" + flag.replace("_", "-"))
         print(f"[Visualization] {scenario}", flush=True)
@@ -147,6 +163,8 @@ try:
                 controller_version=CONTROLLER_VERSION,
             )
             test_output = os.path.join(path, "rule_vehicle_visualization", run_name)
+        if args.action_envelope:
+            test_output = os.path.join(test_output, ENVELOPE_VERSION)
         displayed_roles = {i + 1: profile for i, profile in rule_vehicles.items()}
         print(f"[Rule vehicles] {len(rule_vehicles)}/{parameters.n_agents} "
               f"({len(rule_vehicles) / parameters.n_agents:.1%}): "
@@ -161,7 +179,9 @@ try:
         # 固定展示邻居的智能体索引（0-based）。可按需修改。
         parameters.visualize_observed_neighbors_agent_index = 0
         # 显示该车对可见邻居的 z 和训练规则 alpha；0 对应画面中的车辆 1。
-        parameters.is_visualize_nod_alpha = args.method == "nod"
+        # The old training alpha is unrelated to the fixed-rho filter. Use the
+        # new panel here to avoid both visual overlap and a misleading legend.
+        parameters.is_visualize_nod_alpha = args.method == "nod" and not args.action_envelope
         parameters.is_visualize_agent_id = True
         # 关闭“未来三个位置点”可视化
         parameters.is_visualize_future_three_points = False
@@ -179,13 +199,28 @@ try:
             restore_original_actor_distribution(policy)
         if args.env_seed is not None:
             env.set_seed(args.env_seed)
+        rule_policy = None
         if rule_vehicles:
             policy = TestingRulePolicy(policy, env.scenario, rule_vehicles,
                                        cruise_speed=rule_cruise_speed,
                                        lateral_accel_limit=rule_lateral_accel_limit,
                                        non_yielding_emergency_ttc=rule_non_yielding_emergency_ttc)
+            rule_policy = policy
 
         os.makedirs(test_output, exist_ok=True)
+        envelope_policy = None
+        if args.action_envelope:
+            envelope_policy = TestingActionEnvelopePolicy(
+                policy, env.scenario, test_output, priority_module=priority_module,
+                horizon=args.envelope_horizon, speed_count=args.envelope_speed_count,
+                steering_count=args.envelope_steering_count)
+            policy = envelope_policy
+            # AP must finish before filtering. The wrapper owns the original AP
+            # call so rollout cannot filter intermediate policy calls N times.
+            priority_module = None
+            env.scenario.testing_action_envelope = envelope_policy
+            print("[Action envelope] A1 only; rho=0; observed neighbor motion; "
+                  "orange=nominal, blue=adopted, red=uncertified braking")
         with open(os.path.join(test_output, "test_setup.json"), "w") as setup_file:
             json.dump(dict(method=args.method, scenario=parameters.scenario_type, n_agents=parameters.n_agents,
                            environment_backend="current_shared_visualization",
@@ -193,6 +228,7 @@ try:
                            environment_seed=parameters.seed, max_steps=parameters.max_steps,
                            rule_fraction=rule_fraction, rule_vehicles=rule_vehicles,
                            deterministic_actions=not args.stochastic_actions,
+                           action_envelope=envelope_policy.settings() if envelope_policy else None,
                            observation_noise=parameters.is_add_noise,
                            lane_collision_margin=SCENARIOS[parameters.scenario_type].get("lane_collision_margin", 0.),
                            road_collision_mode=SCENARIOS[parameters.scenario_type].get("road_collision_mode", "reference_lane")),
@@ -323,9 +359,10 @@ try:
                                        if step_val is not None else None))
                 }
             if rule_vehicles:
-                env.scenario.testing_rule_overlay = {0: policy.overlay_lines(0)}
+                env.scenario.testing_rule_overlay = {0: rule_policy.overlay_lines(0)}
             return env.render(mode="rgb_array", visualize_when_rgb=True)
 
+        rollout_result = None
         try:
             with torch.no_grad(), set_exploration_type(
                 ExplorationType.RANDOM if args.stochastic_actions else ExplorationType.MODE
@@ -342,6 +379,9 @@ try:
         finally:
             if speed_log_f is not None:
                 speed_log_f.close()
+            if envelope_policy is not None:
+                envelope_policy.close(rollout_result[0] if isinstance(rollout_result, tuple)
+                                      else rollout_result)
 
         # 兼容返回值：部分版本仅返回 out_td
         if isinstance(rollout_result, tuple) and len(rollout_result) == 2:
@@ -350,7 +390,7 @@ try:
             out_td = rollout_result
             frame_list = []
         if rule_vehicles:
-            policy.save_diagnostics(out_td, os.path.join(test_output, 'rule_diagnostics.csv'))
+            rule_policy.save_diagnostics(out_td, os.path.join(test_output, 'rule_diagnostics.csv'))
 
             def rollout_collision_count(name, fallback):
                 values = out_td.get(
