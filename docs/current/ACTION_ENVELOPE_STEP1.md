@@ -9,7 +9,7 @@
 从项目根目录执行：
 
 ```bash
-python -m scripts.visualize_action_envelope --open
+python -m scripts.visualize_action_envelope --stage 1 --open
 ```
 
 默认目录为 `outputs/diagnostics/action_envelope_step1/`：
@@ -150,5 +150,5 @@ python -m pytest tests/test_action_envelope.py -q
 退化重叠恢复、会车/侵入区分、扫掠反例、多邻车共同动作、空邻居、刚体变换不变性、
 候选动作梯度、精确曲线与已有 RK4 的一致性及连续时间净空下界。
 
-下一步应先解决曲线与半平面的差异，再把合作意见作为边界修正份额纳入。
-本步骤已经提供检查这些变化的固定状态入口，尚未实施这些后续修改。
+后续的[第二步](ACTION_ENVELOPE_STEP2.md)已将曲线检查用于可行域和最小动作修正，
+本页保留第一步的半平面对照定义与结果。合作意见接入仍属于后续工作。

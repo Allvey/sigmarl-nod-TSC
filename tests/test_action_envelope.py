@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from utilities.nod_marl.action_envelope import (
-    bicycle_derivative, build_action_halfplanes, circle_kinematics,
+    bicycle_derivative, build_action_halfplanes, build_trajectory_action_set, circle_kinematics,
     held_action_rollout, orca_projection, swept_clearance,
 )
 
@@ -154,7 +154,7 @@ def test_diagnostic_export_keeps_grid_values_and_default_case_expectations(tmp_p
     import csv
     import json
     from scripts.visualize_action_envelope import generate
-    summary = generate(tmp_path, speed_count=3, steering_count=3)
+    summary = generate(tmp_path, speed_count=3, steering_count=3, stage=1)
     assert summary['all_expectations_matched']
     saved = json.loads((tmp_path / 'summary.json').read_text())
     assert saved == summary
@@ -175,3 +175,119 @@ def test_invalid_projection_parameters_rejected(key, value):
     kwargs[key] = value
     with pytest.raises(ValueError):
         orca_projection(tensor([.5, 0]), tensor([.2, 0]), .12, **kwargs)
+
+
+def trajectory_set(ego, neighbor, other, grid=None):
+    if grid is None:
+        grid = torch.cartesian_prod(torch.linspace(0, 1, 11, dtype=torch.float64),
+                                    torch.linspace(-.6, .6, 25, dtype=torch.float64))
+    return build_trajectory_action_set(ego, neighbor, other, grid, GEOMETRY,
+                                       action_low=tensor([0, -.6]), action_high=tensor([1, .6]), **AXLES)
+
+
+def test_projection_preserves_exact_offgrid_nominal_and_original_snapshot():
+    ego, neighbor, _, other = pair()
+    domain = trajectory_set(ego, neighbor, other)
+    nominal = tensor([.4771, -.0123])
+    result = domain.project(nominal)
+    assert result.status == 'kept' and result.cost == 0
+    assert result.grid_index is None and result.clearance_lower > 0
+    torch.testing.assert_close(result.action, nominal, rtol=0, atol=0)
+    ego.add_(100)  # the domain keeps its prediction problem frozen
+    neighbor.zero_()
+    assert domain.project(nominal).status == 'kept'
+
+
+def test_projection_selects_global_grid_minimum_and_recovers_headon_actions():
+    ego, neighbor, nominal, other = pair(0)
+    domain = trajectory_set(ego, neighbor, other)
+    assert domain.feasible.any()
+    assert (envelope(ego, neighbor, nominal, other).signed_max(domain.candidates) > 0).all()
+    result = domain.project(nominal)
+    assert result.status == 'projected' and result.clearance_lower >= 0
+    torch.testing.assert_close(result.action, domain.candidates[result.grid_index])
+    costs = ((domain.candidates - nominal) / domain.cost_scale).square().sum(-1)
+    assert result.cost == float(costs[domain.feasible].min())
+    assert domain.within_bounds(result.action)
+    fine = swept_clearance(ego, result.action, neighbor, other, GEOMETRY, substep=.001, **AXLES)
+    assert fine['sampled'] >= 0
+    batch = domain.grid_projection_indices(domain.candidates[:9], chunk_size=2)
+    brute = torch.stack([costs.new_tensor(
+        int(domain.grid_projection_indices(a)), dtype=torch.long) for a in domain.candidates[:9]])
+    torch.testing.assert_close(batch, brute)
+
+
+def test_sweep_violation_has_gradient_and_projection_rejects_sweep_contact():
+    ego, neighbor = tensor([0, 0, 0]), tensor([[.25, .25, 0]])
+    other, nominal = tensor([[0, 0]]), tensor([.3, math.radians(23)]).requires_grad_()
+    domain = trajectory_set(ego, neighbor, other)
+    violation = domain.violation(nominal)
+    assert violation > .02
+    violation.backward()
+    assert torch.isfinite(nominal.grad).all() and nominal.grad.abs().sum() > 0
+    result = domain.project(nominal.detach())
+    assert result.status == 'projected' and result.clearance_lower >= 0
+
+
+def test_out_of_bounds_candidates_are_excluded_and_normalized_cost_is_used():
+    ego, neighbor, _, other = pair()
+    # With no neighbors these are all geometrically clear; two are out of bounds.
+    grid = tensor([[1.1, 0], [.5, .7], [.4, -.3], [.8, -.1]])
+    domain = trajectory_set(ego, neighbor[:0], other[:0], grid)
+    assert domain.feasible.tolist() == [False, False, True, True]
+    nominal = tensor([1.2, 0])
+    result = domain.project(nominal)
+    assert result.status == 'projected' and not result.nominal_within_bounds
+    assert result.reason == 'nominal_out_of_bounds'
+    costs = ((grid[2:] - nominal) / tensor([1, .6])).square().sum(-1)
+    assert result.cost == float(costs.min())
+
+
+def test_projection_failure_returns_no_action_and_distinguishes_grid_failure():
+    ego, neighbor, nominal, other = pair(0)
+    domain = trajectory_set(ego, neighbor, other, tensor([[.5, 0]]))
+    result = domain.project(nominal)
+    assert result.status == 'no_feasible' and result.action is None
+    assert result.reason == 'grid_has_no_certified_action'
+    # Current contact cannot be cleared retrospectively, even by a moving action.
+    neighbor[0, :2] = ego[:2]
+    touching = trajectory_set(ego, neighbor, other)
+    result = touching.project(nominal)
+    assert result.status == 'no_feasible' and result.action is None
+    assert result.clearance_lower is None and result.reason == 'initial_buffer_contact'
+    assert (touching.grid_projection_indices(tensor([[0, 0], [.5, .2]])) == -1).all()
+
+
+def test_empty_grid_can_still_keep_exact_nominal_and_never_accepts_negative_clearance():
+    ego, neighbor, nominal, other = pair()
+    empty = trajectory_set(ego, neighbor, other, tensor([]).reshape(0, 2))
+    assert empty.project(nominal).status == 'kept'
+    # Almost tangent buffered circles, with a tiny actual violation.
+    radius = math.hypot(GEOMETRY['length'] / 6, GEOMETRY['width'] / 2)
+    x = 2 * GEOMETRY['length'] / 3 + 2 * radius + GEOMETRY['buffer'] - 1e-10
+    domain = trajectory_set(tensor([0, 0, 0]), tensor([[x, 0, 0]]), tensor([[0, 0]]))
+    assert domain.project(tensor([0, 0])).status == 'no_feasible'
+
+
+def test_step2_exports_safe_projections_and_explicit_failure(tmp_path):
+    import csv
+    import json
+    from scripts.visualize_action_envelope import generate
+    summary = generate(tmp_path, speed_count=3, steering_count=3, stage=2)
+    assert summary['stage'] == 2 and summary['all_expectations_matched']
+    assert len(summary['cases']) == 6
+    for case in summary['cases']:
+        if case['projection_status'] == 'no_feasible':
+            assert case['projected_action'] is None
+            assert case['projection_reason'] == 'initial_buffer_contact'
+        else:
+            assert case['projected_clearance_lower_m'] >= 0
+    with (tmp_path / 'action_grid.csv').open() as file:
+        rows = list(csv.DictReader(file))
+    for row in rows:
+        assert float(row['curve_violation_m']) == max(0, -float(row['clearance_lower_m']))
+        if row['projection_status'] != 'no_feasible':
+            assert float(row['projected_clearance_lower_m']) >= 0
+        else:
+            assert row['projected_speed_mps'] == ''
+    assert json.loads((tmp_path / 'summary.json').read_text()) == summary

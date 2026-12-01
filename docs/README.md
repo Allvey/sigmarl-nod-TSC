@@ -5,6 +5,10 @@ method, reusable repository details, or an earlier experiment.
 
 ## Current method
 
+- [ACTION_ENVELOPE_STEP2.md](current/ACTION_ENVELOPE_STEP2.md): held-bicycle
+  trajectory feasible set, exact nominal-action retention, nearest certified
+  grid-action selection and explicit no-action failure diagnostics; fixed rho=0.
+
 - [ACTION_ENVELOPE_STEP1.md](current/ACTION_ENVELOPE_STEP1.md): fixed-rho bicycle
   action constraints, circle-pair ORCA half-planes, independent curved-trajectory
   clearance checks and interactive fixed-state diagnostics; no training integration.

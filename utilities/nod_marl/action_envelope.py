@@ -1,7 +1,8 @@
 """Fixed-reference ORCA half-planes pulled back through bicycle kinematics.
 
-Step-one diagnostics only: rho=0, so the ego vehicle takes the full velocity
-correction. No learned opinions, PPO updates, or action replacement occur here.
+Fixed rho=0 diagnostics: half-plane comparison and held-bicycle trajectory
+feasibility with nearest feasible grid-action selection. No learned opinions,
+PPO updates or replacement of live environment actions occur here.
 The circle projection in ``orca_projection`` adapts RVO2's Apache-2.0 algorithm
 (Copyright 2008 University of North Carolina at Chapel Hill). See
 ORCA_LICENSE.txt and https://github.com/sybrenstuvel/Python-RVO2/blob/main/src/Agent.cpp.
@@ -9,10 +10,11 @@ Changes: vectorized PyTorch, explicit degeneracy handling, full correction.
 """
 from dataclasses import dataclass
 import math
+from typing import Optional
 
 import torch
 
-from utilities.nod_marl.vehicle_geometry import circle_offsets
+from utilities.nod_marl.vehicle_geometry import circle_offsets, pair_clearance
 
 
 def _finite(value, name):
@@ -230,3 +232,154 @@ def swept_clearance(ego_state, actions, neighbor_states, neighbor_actions,
         sampled=relative.norm(dim=-1).amin(dim=(-4, -3, -2, -1)) - threshold,
         chord=chord_distance.amin(dim=(-4, -3, -2, -1)) - threshold,
         lower_bound=(chord_distance - error).amin(dim=(-4, -3, -2, -1)) - threshold)
+
+
+@dataclass(frozen=True)
+class ActionProjection:
+    """A retained nominal action, nearest certified grid action, or explicit failure.
+
+    ``action=None`` must not be executed. A missing grid action does not prove
+    that the continuous feasible set is empty. Clearance is buffered, in metres;
+    cost is the dimensionless normalized squared change in (speed, steering).
+    """
+    status: str  # kept / projected / no_feasible
+    action: Optional[torch.Tensor]  # a single (speed, steering)
+    nominal_clearance_lower: float
+    nominal_within_bounds: bool
+    clearance_lower: Optional[float]
+    cost: Optional[float]
+    grid_index: Optional[int]  # None for retained off-grid nominal
+    reason: str
+
+
+@dataclass(frozen=True)
+class TrajectoryActionSet:
+    """Certified grid actions for one frozen, held-control prediction problem.
+
+    Half-planes do not gate membership. Input bounds constrain controls only;
+    road boundaries and actuator slew are not represented in this diagnostic.
+    """
+    ego_state: torch.Tensor
+    neighbor_states: torch.Tensor
+    neighbor_actions: torch.Tensor
+    candidates: torch.Tensor
+    geometry: dict
+    action_low: torch.Tensor
+    action_high: torch.Tensor
+    cost_scale: torch.Tensor
+    clearance_lower: torch.Tensor
+    sampled_clearance: torch.Tensor
+    feasible: torch.Tensor
+    initial_clearance: float
+    l_f: float
+    l_r: float
+    horizon: float
+    substep: float
+
+    def within_bounds(self, actions):
+        return ((actions >= self.action_low) & (actions <= self.action_high)).all(-1)
+
+    def signed_constraint(self, actions):
+        """G_signed=-d_lower, in metres; nonpositive means certified clearance.
+
+        This is a geometric constraint; physical action bounds are checked
+        separately. Gradients with respect to candidate actions are retained.
+        """
+        return -swept_clearance(
+            self.ego_state, actions, self.neighbor_states, self.neighbor_actions,
+            self.geometry, l_f=self.l_f, l_r=self.l_r,
+            horizon=self.horizon, substep=self.substep)['lower_bound']
+
+    def violation(self, actions):
+        return self.signed_constraint(actions).clamp_min(0)
+
+    def grid_projection_indices(self, nominal_actions, *, chunk_size=256):
+        """Nearest certified grid index per nominal action, -1 if none exists.
+
+        The comparison covers every feasible grid point, with stable first-index
+        tie breaking. Chunking limits the pairwise cost matrix's memory usage.
+        This method searches the grid; ``project`` also checks the exact nominal.
+        """
+        if nominal_actions.shape[-1] != 2 or chunk_size < 1:
+            raise ValueError('Expected (...,2) nominal actions and positive chunk size')
+        _finite(nominal_actions, 'Nominal actions')
+        valid_ids = self.feasible.nonzero(as_tuple=False).flatten()
+        flat = nominal_actions.reshape(-1, 2)
+        if valid_ids.numel() == 0:
+            return torch.full(nominal_actions.shape[:-1], -1, dtype=torch.long, device=flat.device)
+        valid = self.candidates[valid_ids]
+        result = []
+        for part in flat.split(chunk_size):
+            costs = ((part[:, None, :] - valid[None, :, :]) / self.cost_scale).square().sum(-1)
+            result.append(valid_ids[costs.argmin(-1)])
+        if not result:
+            return torch.empty(nominal_actions.shape[:-1], dtype=torch.long, device=flat.device)
+        return torch.cat(result).reshape(nominal_actions.shape[:-1])
+
+    def project(self, nominal_action):
+        """Preserve an exactly feasible nominal, otherwise minimize over the grid.
+
+        The exact nominal is never snapped to the grid when it is admissible.
+        A failed search returns no action, including in current buffer contact.
+        """
+        if nominal_action.shape != (2,):
+            raise ValueError('Expected one nominal (speed, steering) action of shape [2]')
+        _finite(nominal_action, 'Nominal action')
+        clearance = -float(self.signed_constraint(nominal_action))
+        bounded = bool(self.within_bounds(nominal_action))
+        if bounded and clearance >= 0:
+            return ActionProjection('kept', nominal_action.detach().clone(), clearance,
+                                    bounded, clearance, 0., None, 'nominal_certified')
+        index = int(self.grid_projection_indices(nominal_action))
+        if index < 0:
+            reason = ('initial_buffer_contact' if self.initial_clearance < 0
+                      else 'grid_has_no_certified_action')
+            return ActionProjection('no_feasible', None, clearance, bounded, None, None, None, reason)
+        action = self.candidates[index].clone()
+        cost = float(((action - nominal_action) / self.cost_scale).square().sum())
+        return ActionProjection('projected', action, clearance, bounded,
+                                float(self.clearance_lower[index]), cost, index,
+                                'nominal_uncertified' if bounded else 'nominal_out_of_bounds')
+
+
+def build_trajectory_action_set(ego_state, neighbor_states, neighbor_actions,
+                                candidates, geometry, *, action_low, action_high,
+                                l_f, l_r, horizon=1., substep=.02, chunk_size=512):
+    """Evaluate a bounded candidate grid with the continuous-time arc lower bound.
+
+    Uses the existing circle cover and exact bicycle rollout. Each constraint
+    includes all observed neighbors and their fixed reference controls. Strict
+    d_lower>=0 is used: no negative clearance tolerance is silently accepted.
+    """
+    _validate_geometry(geometry)
+    if (ego_state.shape != (3,) or neighbor_states.ndim != 2 or neighbor_states.shape[1] != 3
+            or neighbor_actions.shape != (neighbor_states.shape[0], 2)
+            or candidates.ndim != 2 or candidates.shape[1] != 2
+            or action_low.shape != (2,) or action_high.shape != (2,) or chunk_size < 1):
+        raise ValueError('Expected ego [3], neighbors [N,3]/[N,2], grid [M,2], bounds [2]')
+    for value in (ego_state, neighbor_states, neighbor_actions, candidates, action_low, action_high):
+        _finite(value, 'State, action grid and bounds')
+    if ((action_low >= action_high).any()
+            or action_low[1] <= -math.pi / 2 or action_high[1] >= math.pi / 2):
+        raise ValueError('Expected increasing action bounds and steering strictly inside (-pi/2,pi/2)')
+    # Validation also covers the empty-grid / empty-neighbor case.
+    bicycle_derivative(ego_state, action_low, l_f=l_f, l_r=l_r)
+    if not (horizon > 0 and substep > 0 and math.isfinite(horizon + substep)):
+        raise ValueError('horizon and substep must be finite and positive')
+    ego_state, neighbor_states, neighbor_actions, candidates, action_low, action_high = (
+        value.detach().clone() for value in
+        (ego_state, neighbor_states, neighbor_actions, candidates, action_low, action_high))
+    checks = [swept_clearance(ego_state, part, neighbor_states, neighbor_actions, geometry,
+                             l_f=l_f, l_r=l_r, horizon=horizon, substep=substep)
+              for part in candidates.split(chunk_size) if part.shape[0]]
+    lower = torch.cat([check['lower_bound'] for check in checks]) if checks else candidates.new_empty(0)
+    sampled = torch.cat([check['sampled'] for check in checks]) if checks else candidates.new_empty(0)
+    bounded = ((candidates >= action_low) & (candidates <= action_high)).all(-1)
+    cost_scale = torch.maximum(action_low.abs(), action_high.abs())
+    initial = float(pair_clearance(neighbor_states[:, :2] - ego_state[:2],
+                                  ego_state[2], neighbor_states[:, 2], geometry).amin()
+                    - geometry['buffer']) if neighbor_states.shape[0] else math.inf
+    return TrajectoryActionSet(ego_state, neighbor_states, neighbor_actions, candidates,
+                               dict(geometry), action_low, action_high, cost_scale,
+                               lower, sampled, bounded & (lower >= 0), initial,
+                               l_f, l_r, horizon, substep)
