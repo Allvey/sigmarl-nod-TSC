@@ -5,6 +5,10 @@ method, reusable repository details, or an earlier experiment.
 
 ## Current method
 
+- [ACTION_ENVELOPE_STEP1.md](current/ACTION_ENVELOPE_STEP1.md): fixed-rho bicycle
+  action constraints, circle-pair ORCA half-planes, independent curved-trajectory
+  clearance checks and interactive fixed-state diagnostics; no training integration.
+
 - [CBF_NOD_SAFETY.md](current/CBF_NOD_SAFETY.md): independent two-stage integration
   from the trained CBF PPO policy; fixed behavior during NOD/Value fitting,
   then bounded, gradual Safety updates with opinion confidence/TTC guards.

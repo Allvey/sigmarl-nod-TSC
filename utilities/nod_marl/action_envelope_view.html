@@ -1,0 +1,115 @@
+<div id="bicycle-envelope-step1">
+  <style>
+    #bicycle-envelope-step1 { color-scheme:light dark; font-family:system-ui,sans-serif; font-size:var(--font-size-base,14px); color:var(--foreground,CanvasText); --ae-bg:var(--background,Canvas); --ae-ink:var(--foreground,CanvasText); --ae-grid:var(--border,light-dark(oklch(84% 0 0),oklch(38% 0 0))); --ae-ego:var(--viz-series-1,var(--blue,light-dark(oklch(49% .17 250),oklch(76% .12 250)))); --ae-neighbor:var(--viz-series-2,var(--purple,light-dark(oklch(46% .17 310),oklch(77% .12 310)))); --ae-pass:var(--green,light-dark(oklch(47% .13 150),oklch(77% .12 150))); --ae-fail:var(--red,light-dark(oklch(53% .18 25),oklch(78% .12 25))); --ae-curve:var(--orange,light-dark(oklch(52% .13 65),oklch(80% .13 65))); }
+    #bicycle-envelope-step1 .ae-title { margin:0 100px 12px 0; font-weight:500; }
+    #bicycle-envelope-step1 .ae-controls { display:flex; flex-wrap:wrap; gap:12px; align-items:center; margin-bottom:12px; }
+    #bicycle-envelope-step1 .ae-controls label { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+    #bicycle-envelope-step1 .ae-plots { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:20px; }
+    #bicycle-envelope-step1 figure { margin:0; min-width:0; }
+    #bicycle-envelope-step1 figcaption { margin-bottom:8px; font-weight:500; }
+    #bicycle-envelope-step1 canvas { display:block; width:100%; height:340px; }
+    #bicycle-envelope-step1 .ae-result { margin-top:12px; min-height:2.8em; }
+    #bicycle-envelope-step1 .ae-legend { display:flex; flex-wrap:wrap; gap:8px 20px; margin-top:8px; }
+    #bicycle-envelope-step1 .ae-key { display:inline-block; width:12px; height:12px; margin-right:5px; background:var(--ae-pass); }
+    #bicycle-envelope-step1 .ae-key-fail { background:var(--ae-fail); }
+    #bicycle-envelope-step1 .ae-key-curve { background:var(--ae-curve); }
+    #bicycle-envelope-step1 .ae-key-conservative { background:var(--ae-ego); }
+    #bicycle-envelope-step1 .ae-model { margin:8px 0 12px; }
+    @media(max-width:740px) { #bicycle-envelope-step1 .ae-plots { grid-template-columns:1fr; gap:16px; } }
+  </style>
+  <div class="ae-title">车辆动作约束 · 固定 ρ=0</div>
+  <div class="ae-controls">
+    <label class="form-label">场景 <select class="form-select" data-field="case" aria-label="固定测试场景"></select></label>
+    <label class="form-label">车速 <output data-field="speed-label" class="tabular-nums"></output><input class="form-range" data-field="speed" type="range" aria-label="车速网格索引"></label>
+    <label class="form-label">转角 <output data-field="steering-label" class="tabular-nums"></output><input class="form-range" data-field="steering" type="range" aria-label="转角网格索引"></label>
+    <label class="form-label">预览 <output data-field="time-label" class="tabular-nums"></output><input class="form-range" data-field="time" type="range" min="0" max="100" value="0" aria-label="沿预测轨迹预览时间"></label>
+  </div>
+  <div class="ae-model text-small" data-field="model"></div>
+  <div class="ae-plots">
+    <figure><figcaption>道路与车身轨迹（m）</figcaption><canvas data-field="road" role="img" aria-label="本车与邻车覆盖圆、速度箭头及自行车轨迹"></canvas><div class="text-small">本车实线：所选动作；本车虚线：参考动作；另一条虚线：邻车</div></figure>
+    <figure><figcaption>车速—转角网格（点击选择动作）</figcaption><canvas data-field="actions" class="cursor-interaction" role="img" aria-label="转角与车速网格，菱形表示参考动作，十字表示所选动作；亦可用上方滑块选择"></canvas><div class="ae-legend text-small"><span><i class="ae-key"></i>两项通过</span><span><i class="ae-key ae-key-fail"></i>两项未通过</span><span><i class="ae-key ae-key-curve"></i>仅半平面通过</span><span><i class="ae-key ae-key-conservative"></i>仅曲线通过</span></div></figure>
+  </div>
+  <div class="ae-result tabular-nums" data-field="result" aria-live="polite"></div>
+  <script type="application/json" id="bicycle-envelope-data">__ACTION_ENVELOPE_DATA__</script>
+  <script>
+  (() => {
+    const root=document.getElementById('bicycle-envelope-step1');
+    const data=JSON.parse(document.getElementById('bicycle-envelope-data').textContent);
+    const field=name=>root.querySelector(`[data-field="${name}"]`);
+    const select=field('case'), speed=field('speed'), steer=field('steering'), time=field('time');
+    data.cases.forEach((c,i)=>{const option=document.createElement('option');option.value=i;option.textContent=c.label;select.append(option);});
+    speed.min=steer.min=0;speed.max=data.speeds.length-1;steer.max=data.steerings.length-1;
+    speed.step=steer.step=1;
+    const nearest=(values,target)=>values.reduce((best,x,i)=>Math.abs(x-target)<Math.abs(values[best]-target)?i:best,0);
+    let plot=null;
+    const probe=document.createElement('span');probe.style.display='none';root.append(probe);
+    function color(name){probe.style.color=`var(--ae-${name})`;return getComputedStyle(probe).color;}
+    function setup(canvas){const w=canvas.clientWidth,h=340,dpr=window.devicePixelRatio||1;canvas.width=Math.round(w*dpr);canvas.height=h*dpr;const ctx=canvas.getContext('2d');ctx.scale(dpr,dpr);ctx.fillStyle=color('bg');ctx.fillRect(0,0,w,h);ctx.font=`${getComputedStyle(root).fontSize} system-ui`;ctx.lineWidth=1;return {ctx,w,h};}
+    function line(ctx,points,stroke,width=1,dash=[]){ctx.beginPath();points.forEach((p,i)=>i?ctx.lineTo(...p):ctx.moveTo(...p));ctx.strokeStyle=stroke;ctx.lineWidth=width;ctx.setLineDash(dash);ctx.stroke();ctx.setLineDash([]);}
+    function text(ctx,value,x,y,align='left'){ctx.fillStyle=color('ink');ctx.textAlign=align;ctx.fillText(value,x,y);}
+    function rollout(state,action,t){const [x,y,yaw]=state,[v,delta]=action,L=data.axles.l_f+data.axles.l_r,beta=Math.atan(data.axles.l_r/L*Math.tan(delta)),omega=v*Math.cos(beta)/L*Math.tan(delta),angle=omega*t,half=angle/2,sinc=Math.abs(half)<1e-10?1:Math.sin(half)/half;return [x+v*t*sinc*Math.cos(yaw+beta+half),y+v*t*sinc*Math.sin(yaw+beta+half),yaw+angle];}
+    function path(state,action){return Array.from({length:81},(_,i)=>rollout(state,action,data.horizon*i/80));}
+    function arrow(ctx,a,b,stroke){line(ctx,[a,b],stroke,1.4);const theta=Math.atan2(b[1]-a[1],b[0]-a[0]);line(ctx,[[b[0]-5*Math.cos(theta-.45),b[1]-5*Math.sin(theta-.45)],b,[b[0]-5*Math.cos(theta+.45),b[1]-5*Math.sin(theta+.45)]],stroke,1.4);}
+    function drawRoad(c,action){
+      const {ctx,w,h}=setup(field('road'));
+      const paths=[path(c.ego,action),path(c.ego,c.reference),...c.neighbors.map((s,i)=>path(s,c.other[i]))],points=paths.flat();
+      const xmin=Math.min(...points.map(p=>p[0]))-.13,xmax=Math.max(...points.map(p=>p[0]))+.13,ymin=Math.min(...points.map(p=>p[1]))-.13,ymax=Math.max(...points.map(p=>p[1]))+.13;
+      const scale=Math.min((w-66)/(xmax-xmin),(h-56)/(ymax-ymin));
+      const ox=44+(w-66-scale*(xmax-xmin))/2,oy=12+(h-56-scale*(ymax-ymin))/2;
+      const xy=p=>[ox+(p[0]-xmin)*scale,oy+(ymax-p[1])*scale];
+      const x1=xy([xmin,ymin])[0],x2=xy([xmax,ymin])[0],top=xy([xmin,ymax])[1],bottom=xy([xmin,ymin])[1];
+      for(const y of [-.0885,.0885,.2655]){if(y<ymin||y>ymax)continue;line(ctx,[xy([xmin,y]),xy([xmax,y])],color('grid'),1,y===.0885&&c.road==='parallel'?[5,5]:[]);}
+      if(c.road==='crossing')for(const x of [-.0885,.0885])line(ctx,[xy([x,ymin]),xy([x,ymax])],color('grid'));
+      line(ctx,[[x1,top],[x1,bottom],[x2,bottom]],color('grid'));
+      for(let i=0;i<4;i++){const x=xmin+(xmax-xmin)*i/3;const px=xy([x,ymin])[0];text(ctx,x.toFixed(1),px,bottom+20,'center');}
+      for(let i=0;i<3;i++){const y=ymin+(ymax-ymin)*i/2;text(ctx,y.toFixed(1),x1-6,xy([xmin,y])[1]+4,'right');}
+      line(ctx,path(c.ego,c.reference).map(xy),color('ego'),1,[4,4]);
+      c.neighbors.forEach((s,i)=>line(ctx,path(s,c.other[i]).map(xy),color('neighbor'),1.5,[5,4]));
+      line(ctx,path(c.ego,action).map(xy),color('ego'),2.4);
+      function car(initial,act,stroke,label){
+        const state=rollout(initial,act,+time.value/100*data.horizon),[x,y,yaw]=state;
+        const corners=[[-1,-1],[1,-1],[1,1],[-1,1]].map(([a,b])=>{const dx=a*data.geometry.length/2,dy=b*data.geometry.width/2;return xy([x+dx*Math.cos(yaw)-dy*Math.sin(yaw),y+dx*Math.sin(yaw)+dy*Math.cos(yaw)]);});
+        ctx.globalAlpha=.18;ctx.beginPath();corners.forEach((p,i)=>i?ctx.lineTo(...p):ctx.moveTo(...p));ctx.closePath();ctx.fillStyle=stroke;ctx.fill();ctx.globalAlpha=1;line(ctx,[...corners,corners[0]],stroke,1.5);
+        const n=data.geometry.circles,half=data.geometry.length/(2*n),radius=Math.hypot(half,data.geometry.width/2),L=data.axles.l_f+data.axles.l_r,beta=Math.atan(data.axles.l_r/L*Math.tan(act[1])),omega=act[0]*Math.cos(beta)/L*Math.tan(act[1]);
+        for(let k=0;k<n;k++){const s=-data.geometry.length/2+half+2*half*k,cx=x+s*Math.cos(yaw),cy=y+s*Math.sin(yaw),p=xy([cx,cy]);ctx.beginPath();ctx.arc(p[0],p[1],radius*scale,0,2*Math.PI);ctx.strokeStyle=stroke;ctx.lineWidth=1;ctx.stroke();const vx=act[0]*Math.cos(yaw+beta)-s*omega*Math.sin(yaw),vy=act[0]*Math.sin(yaw+beta)+s*omega*Math.cos(yaw);if(Math.hypot(vx,vy)>1e-5)arrow(ctx,p,xy([cx+.18*vx,cy+.18*vy]),stroke);}
+        const p=xy([x,y]),isEgo=label==='本车';text(ctx,label,Math.max(60,Math.min(w-60,p[0]+(isEgo?-12:12))),Math.max(16,Math.min(h-42,p[1]+(isEgo?1:-1)*(data.geometry.length*scale/2+16))),isEgo?'right':'left');
+      }
+      car(c.ego,action,color('ego'),'本车');c.neighbors.forEach((s,i)=>car(s,c.other[i],color('neighbor'),`邻车${i+1}`));
+    }
+    function drawActions(c,action){
+      const {ctx,w,h}=setup(field('actions')),left=51,right=w-15,top=12,bottom=h-45;
+      const vmin=data.speeds[0],vmax=data.speeds.at(-1),dmin=data.steerings[0],dmax=data.steerings.at(-1);
+      const px=d=>left+(d-dmin)/(dmax-dmin)*(right-left),py=v=>bottom-(v-vmin)/(vmax-vmin)*(bottom-top);
+      const nx=data.steerings.length,ny=data.speeds.length,cw=(right-left)/nx,ch=(bottom-top)/ny;
+      const colors=['pass','fail','curve','ego'].map(color);
+      ctx.globalAlpha=.32;for(let i=0;i<ny;i++)for(let j=0;j<nx;j++){ctx.fillStyle=colors[c.status[i*nx+j]];ctx.fillRect(left+j*cw,top+(ny-1-i)*ch,cw+.4,ch+.4);}ctx.globalAlpha=1;
+      // Boundary edges emphasize the sampled half-plane boundary, independent
+      // of the separate curved-trajectory check encoded by the cell colors.
+      for(let i=0;i<ny;i++)for(let j=1;j<nx;j++)if(([0,2].includes(c.status[i*nx+j]))!==([0,2].includes(c.status[i*nx+j-1])))line(ctx,[[left+j*cw,top+(ny-1-i)*ch],[left+j*cw,top+(ny-i)*ch]],color('ink'));
+      for(const degree of [-30,0,30]){const x=px(degree*Math.PI/180);line(ctx,[[x,top],[x,bottom]],color('grid'));text(ctx,`${degree}°`,x,bottom+21,'center');}
+      for(const fraction of [0,.5,1]){const v=vmin+(vmax-vmin)*fraction,y=py(v);line(ctx,[[left,y],[right,y]],color('grid'));text(ctx,v.toFixed(2),left-7,y+4,'right');}
+      line(ctx,[[left,top],[left,bottom],[right,bottom]],color('ink'));
+      text(ctx,'车速 m/s',left,top+17);text(ctx,'转角 δ',right,h-5,'right');
+      const ref=[px(c.reference[1]),py(c.reference[0])];line(ctx,[[ref[0],ref[1]-8],[ref[0]+8,ref[1]],[ref[0],ref[1]+8],[ref[0]-8,ref[1]],[ref[0],ref[1]-8]],color('neighbor'),2);
+      const p=[px(action[1]),py(action[0])];line(ctx,[[p[0]-5,p[1]],[p[0]+5,p[1]]],color('ink'),2);line(ctx,[[p[0],p[1]-5],[p[0],p[1]+5]],color('ink'),2);
+      plot={left,right,top,bottom};
+    }
+    function save(){if(window.openai?.setWidgetState)window.openai.setWidgetState({modelContent:{case:data.cases[+select.value].id,speed:data.speeds[+speed.value],steering_deg:data.steerings[+steer.value]*180/Math.PI},privateContent:{caseIndex:+select.value,speedIndex:+speed.value,steeringIndex:+steer.value,time:+time.value}}).catch(()=>{});}
+    function draw(){if(field('road').clientWidth<100||field('actions').clientWidth<100)return;const c=data.cases[+select.value],action=[data.speeds[+speed.value],data.steerings[+steer.value]],index=+speed.value*data.steerings.length+(+steer.value),hp=[0,2].includes(c.status[index]),arc=[0,3].includes(c.status[index]);
+      field('speed-label').textContent=`${action[0].toFixed(2)} m/s`;field('steering-label').textContent=`${(action[1]*180/Math.PI).toFixed(0)}°`;field('time-label').textContent=`${(+time.value*data.horizon/100).toFixed(2)} s`;
+      field('model').textContent=`预瞄 ${data.horizon.toFixed(2)} s · 邻车保持参考控制 · 三圆覆盖 + ${data.geometry.buffer.toFixed(2)} m 缓冲 · ◇ 参考动作 / + 所选动作`;
+      field('result').textContent=`半平面 ${hp?'通过':'未通过'} · 曲线 ${arc?'通过':c.sampled[index]<0?'存在缓冲接触':'未获净空证明'} ｜ g=${c.g[index].toFixed(4)} m/s · 违规量=${Math.max(0,c.g[index]).toFixed(4)} m/s · 曲线净空下界=${c.lower[index].toFixed(4)} m`;
+      drawRoad(c,action);drawActions(c,action);
+    }
+    function chooseCase(){const c=data.cases[+select.value];speed.value=nearest(data.speeds,c.selected[0]);steer.value=nearest(data.steerings,c.selected[1]);time.value=0;draw();}
+    function restore(state){const p=state?.privateContent;if(!p||!data.cases[p.caseIndex])return false;select.value=p.caseIndex;speed.value=Math.min(+speed.max,Math.max(0,p.speedIndex));steer.value=Math.min(+steer.max,Math.max(0,p.steeringIndex));time.value=p.time??0;draw();return true;}
+    select.addEventListener('change',()=>{chooseCase();save();});for(const input of [speed,steer,time])input.addEventListener('input',()=>{draw();save();});
+    field('actions').addEventListener('click',event=>{if(!plot)return;const rect=event.currentTarget.getBoundingClientRect(),x=event.clientX-rect.left,y=event.clientY-rect.top;if(x<plot.left||x>plot.right||y<plot.top||y>plot.bottom)return;steer.value=Math.min(+steer.max,Math.floor((x-plot.left)/(plot.right-plot.left)*data.steerings.length));speed.value=Math.min(+speed.max,Math.floor((plot.bottom-y)/(plot.bottom-plot.top)*data.speeds.length));draw();save();});
+    new ResizeObserver(()=>draw()).observe(root);
+    window.matchMedia('(prefers-color-scheme:dark)').addEventListener('change',draw);
+    new MutationObserver(()=>draw()).observe(document.documentElement,{attributes:true,attributeFilter:['class','data-theme','style']});
+    window.addEventListener('openai:set_globals',event=>restore(event.detail?.globals?.widgetState));
+    if(!restore(window.openai?.widgetState))chooseCase();
+  })();
+  </script>
+</div>
