@@ -5,6 +5,9 @@ method, reusable repository details, or an earlier experiment.
 
 ## Current method
 
+- [ACTION_ENVELOPE_STEP4.md](current/ACTION_ENVELOPE_STEP4.md): opinion-conditioned
+  executable neighbor hypotheses, fixed-state comparison and optional A1 visualization.
+
 - [ACTION_ENVELOPE_STEP3.md](current/ACTION_ENVELOPE_STEP3.md): testing-only A1
   action correction v3, full bicycle/VMAS execution prediction, guarded risk recovery,
   bounded steering and direction-preserving corrections, next-tick road checks,

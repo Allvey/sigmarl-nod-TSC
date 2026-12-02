@@ -24,7 +24,7 @@ from utilities.testing_rule_coordinator import CONTROLLER_VERSION
 from utilities.testing_evaluation import rule_run_name, summarize_rule_run
 from utilities.sota_evaluation import select_best_checkpoint
 from utilities.testing_baseline import configure_sigmarl_visualization, restore_original_actor_distribution
-from utilities.testing_action_envelope import TestingActionEnvelopePolicy, ENVELOPE_VERSION
+from utilities.testing_action_envelope import TestingActionEnvelopePolicy, ENVELOPE_VERSION, OPINION_ENVELOPE_VERSION
 
 parser = argparse.ArgumentParser(description="Visualize NOD, task-only PPO or SigmaRL in one or more scenarios.")
 parser.add_argument("--method", choices=("nod", "ppo", "sigmarl"), default="nod")
@@ -44,11 +44,22 @@ parser.add_argument("--no-video", action="store_true")
 parser.add_argument("--no-speed-print", action="store_true")
 parser.add_argument("--no-realtime", action="store_true")
 parser.add_argument("--action-envelope", action="store_true",
-                    help="Testing only: correct A1 after the original policy; fixed rho=0.")
+                    help="Testing only: correct A1 after the original policy; default rho=0.")
+opinion_options = parser.add_mutually_exclusive_group()
+opinion_options.add_argument("--envelope-opinion", action="store_true",
+                             help="Use cached local NOD opinions for conditional neighbor hypotheses.")
+opinion_options.add_argument("--envelope-rho", type=float,
+                             help="Diagnostic fixed neighbor cooperation assumption in [0,1].")
 parser.add_argument("--envelope-horizon", type=float, default=1.)
 parser.add_argument("--envelope-speed-count", type=int, default=21)
 parser.add_argument("--envelope-steering-count", type=int, default=41)
 args = parser.parse_args()
+if (args.envelope_opinion or args.envelope_rho is not None) and not args.action_envelope:
+    parser.error("Opinion options require --action-envelope")
+if args.envelope_rho is not None and not 0 <= args.envelope_rho <= 1:
+    parser.error("--envelope-rho must be finite and in [0,1]")
+if args.envelope_opinion and args.method != 'nod':
+    parser.error("--envelope-opinion requires --method nod")
 if args.model_path is None:
     args.model_path = {
         "sigmarl": "checkpoints/sigmarl_original/config_v1_2_0/",
@@ -83,7 +94,9 @@ if args.scenarios:
         command += ["--envelope-horizon", str(args.envelope_horizon),
                     "--envelope-speed-count", str(args.envelope_speed_count),
                     "--envelope-steering-count", str(args.envelope_steering_count)]
-        for flag in ("no_video", "no_speed_print", "no_realtime", "stochastic_actions", "action_envelope"):
+        if args.envelope_rho is not None:
+            command += ['--envelope-rho', str(args.envelope_rho)]
+        for flag in ("no_video", "no_speed_print", "no_realtime", "stochastic_actions", "action_envelope", "envelope_opinion"):
             if getattr(args, flag):
                 command.append("--" + flag.replace("_", "-"))
         print(f"[Visualization] {scenario}", flush=True)
@@ -164,7 +177,11 @@ try:
             )
             test_output = os.path.join(path, "rule_vehicle_visualization", run_name)
         if args.action_envelope:
-            test_output = os.path.join(test_output, ENVELOPE_VERSION)
+            if args.envelope_opinion or args.envelope_rho is not None:
+                mode = 'online' if args.envelope_opinion else f'rho{args.envelope_rho:g}'.replace('.', 'p')
+                test_output = os.path.join(test_output, OPINION_ENVELOPE_VERSION, mode)
+            else:
+                test_output = os.path.join(test_output, ENVELOPE_VERSION)
         displayed_roles = {i + 1: profile for i, profile in rule_vehicles.items()}
         print(f"[Rule vehicles] {len(rule_vehicles)}/{parameters.n_agents} "
               f"({len(rule_vehicles) / parameters.n_agents:.1%}): "
@@ -213,14 +230,15 @@ try:
             envelope_policy = TestingActionEnvelopePolicy(
                 policy, env.scenario, test_output, priority_module=priority_module,
                 horizon=args.envelope_horizon, speed_count=args.envelope_speed_count,
-                steering_count=args.envelope_steering_count)
+                steering_count=args.envelope_steering_count,
+                opinion=args.envelope_opinion, fixed_rho=args.envelope_rho)
             policy = envelope_policy
             # AP must finish before filtering. The wrapper owns the original AP
             # call so rollout cannot filter intermediate policy calls N times.
             priority_module = None
             env.scenario.testing_action_envelope = envelope_policy
-            print("[Action envelope] A1 only; rho=0; observed neighbor motion; "
-                  "orange=nominal, blue=adopted, red=uncertified braking")
+            print(f"[Action envelope] A1 only; {envelope_policy.cooperation_mode}; "
+                  "orange=nominal, blue=observed-model pass, cyan=assumes yielding, red=recovery")
         with open(os.path.join(test_output, "test_setup.json"), "w") as setup_file:
             json.dump(dict(method=args.method, scenario=parameters.scenario_type, n_agents=parameters.n_agents,
                            environment_backend="current_shared_visualization",

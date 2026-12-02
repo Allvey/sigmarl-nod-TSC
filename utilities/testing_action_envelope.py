@@ -1,4 +1,4 @@
-"""Testing-only A1 action filter. No opinion, training, or neighbor intent access."""
+"""Testing-only A1 filter with optional local-opinion neighbor hypotheses."""
 import csv
 import json
 import math
@@ -12,12 +12,14 @@ from torch import nn
 
 from utilities.nod_marl.action_envelope import held_twist_rollout
 from utilities.nod_marl.execution_envelope import (
-    BicycleExecution, execution_step, project_execution_action,
+    BicycleExecution, execution_step, project_execution_action, execution_clearance,
     RECOVERY_GUARD_HORIZON, RECOVERY_CLEARANCE_TOL, RECOVERY_RISK_TOL,
 )
 from utilities.nod_marl.vehicle_geometry import geometry_options
+from utilities.nod_marl.opinion_envelope import cached_cooperation, conditional_neighbors
 
 ENVELOPE_VERSION = 'action_envelope_a1_v3'
+OPINION_ENVELOPE_VERSION = 'action_envelope_opinion_v1'
 
 
 class ObservedYawHistory:
@@ -68,7 +70,8 @@ class TestingActionEnvelopePolicy(nn.Module):
     __test__ = False
 
     def __init__(self, policy, scenario, output_dir, *, priority_module=None,
-                 horizon=1., substep=.02, speed_count=21, steering_count=41):
+                 horizon=1., substep=.02, speed_count=21, steering_count=41,
+                 opinion=False, fixed_rho=None):
         super().__init__()
         p = scenario.parameters
         if not p.is_testing_mode or p.is_continue_train:
@@ -77,6 +80,12 @@ class TestingActionEnvelopePolicy(nn.Module):
             raise ValueError('horizon/substep must be finite and positive')
         if speed_count < 3 or speed_count % 2 != 1 or steering_count < 3 or steering_count % 2 != 1:
             raise ValueError('Use odd grid counts >=3 (include zero speed/steering)')
+        if opinion and fixed_rho is not None:
+            raise ValueError('Choose cached opinion or a fixed rho, not both')
+        if fixed_rho is not None and not 0 <= fixed_rho <= 1:
+            raise ValueError('fixed_rho must be finite and in [0,1]')
+        self.use_opinion, self.fixed_rho = opinion, fixed_rho
+        self.cooperation_mode = 'online' if opinion else 'fixed' if fixed_rho is not None else 'none'
         self.policy, self.priority_module = policy, priority_module
         self.scenario = scenario
         self.horizon, self.substep = horizon, substep
@@ -106,16 +115,27 @@ class TestingActionEnvelopePolicy(nn.Module):
                        'adopted_road_pass', 'road_guard_active',
                        'recovery_physical_risk', 'recovery_buffer_risk',
                        'brake_physical_risk', 'brake_buffer_risk',
-                       'recovery_near_guard_pass', 'recovery_candidates', 'solve_ms')
+                       'recovery_near_guard_pass', 'recovery_candidates',
+                       'cooperation_mode', 'cooperation_neighbors', 'conditional_model_certified',
+                       'baseline_adopted_clearance_m', 'baseline_status', 'baseline_command',
+                       'conditional_fallback', 'solve_ms')
         self.writer = csv.DictWriter(self._file, fieldnames=self.fields)
         self.writer.writeheader()
 
     def settings(self):
         model = {key: value if not isinstance(value, float) or math.isfinite(value) else None
                  for key, value in asdict(self.execution).items()}
-        return dict(version=ENVELOPE_VERSION, ego_agent=1, rho=0, horizon=self.horizon, substep=self.substep,
+        return dict(version=ENVELOPE_VERSION if self.cooperation_mode == 'none' else OPINION_ENVELOPE_VERSION,
+                    ego_agent=1, rho='cached_(z+1)/2' if self.use_opinion else self.fixed_rho or 0.,
+                    cooperation_mode=self.cooperation_mode,
+                    conditional_safety='assumes_selected_neighbor_commands_are_executed',
+                    missing_or_unreachable_opinion='original_observed_motion',
+                    model_certified_semantics='no_extra_yield_observed_twist_model',
+                    horizon=self.horizon, substep=self.substep,
                     speed_count=self.speed_count, steering_count=self.steering_count,
-                    geometry=self.geometry, neighbor_prediction='observed_constant_body_twist',
+                    geometry=self.geometry, neighbor_prediction=(
+                        'observed_constant_body_twist' if self.cooperation_mode == 'none' else
+                        'observed_twist_with_conditional_bicycle_hypotheses'),
                     first_observation_yaw_rate=0, sensor_range=float(self.scenario.parameters.nod_sensing_range),
                     execution_model=model, extra_clearance_margin_m=.005,
                     max_filter_steering_change_deg=12, continuity_weight=.25,
@@ -205,10 +225,37 @@ class TestingActionEnvelopePolicy(nn.Module):
             previous = (previous[2] if previous is not None and previous[:2] == (gen, step-1)
                         else None)
             road_checker = self._road_checker(env, state)
-            result, nominal_check, adopted_check, feasible_nodes = project_execution_action(
+            baseline = project_execution_action(
                 state, motion, nominal, steering_state, other, twist, self.geometry, self.execution,
                 previous=previous, road_checker=road_checker, horizon=self.horizon,
                 substep=self.substep, speed_count=self.speed_count, steering_count=self.steering_count)
+            selected = baseline
+            prediction, cooperation = None, []
+            conditional_fallback = False
+            if self.cooperation_mode != 'none':
+                if self.use_opinion:
+                    rho, known, z = cached_cooperation(td, positions, generations, ids, env=env)
+                else:
+                    rho = nominal.new_full((len(ids),), self.fixed_rho)
+                    known, z = torch.ones_like(rho, dtype=torch.bool), torch.zeros_like(rho)
+                prediction, cooperation = conditional_neighbors(
+                    state, motion, nominal, steering_state, other, twist, rho,
+                    self.geometry, self.execution, horizon=self.horizon, substep=self.substep)
+                for j, record in enumerate(cooperation):
+                    record.update(agent=ids[j]+1, opinion_valid=bool(known[j]),
+                                  z=float(z[j]) if self.use_opinion and known[j] else None)
+                if prediction is not None:
+                    conditional = project_execution_action(
+                        state, motion, nominal, steering_state, other, twist, self.geometry, self.execution,
+                        previous=previous, road_checker=road_checker, horizon=self.horizon,
+                        substep=self.substep, speed_count=self.speed_count, steering_count=self.steering_count,
+                        neighbor_prediction=prediction)
+                    if conditional[0].status in ('kept', 'projected'):
+                        selected = conditional
+                    else:
+                        # Freeze v3 recovery: do not recover against an optimistic prediction.
+                        conditional_fallback = True
+            result, nominal_check, adopted_check, feasible_nodes = selected
             command = result.action
             status, reason, before, after, cost = (result.status, result.reason,
                 result.nominal_clearance_lower, result.clearance_lower, result.cost)
@@ -216,7 +263,14 @@ class TestingActionEnvelopePolicy(nn.Module):
             _, _, adopted = execution_step(state, motion, command, steering_state, self.execution)
             self.previous_actions[env] = (gen, step, command.detach().clone())
             actions[env, 0] = command
-            certified = status in ('kept', 'projected') and after >= .005 and bool(adopted_check['road_pass'])
+            baseline_adopted = (execution_clearance(state, motion, command, steering_state, other, twist,
+                self.geometry, self.execution, horizon=self.horizon, substep=self.substep,
+                road_checker=road_checker) if selected is not baseline else adopted_check)
+            conditional_certified = status in ('kept', 'projected') and after >= .005 and bool(adopted_check['road_pass'])
+            certified = conditional_certified and float(baseline_adopted['lower_bound']) >= .005
+            conditional_only = conditional_certified and not certified
+            if conditional_only:
+                status = 'conditional_'+status
             recovery = adopted_check.get('recovery', {})
             elapsed = (time.perf_counter() - started) * 1000
             self.counts[status] += 1
@@ -253,6 +307,11 @@ class TestingActionEnvelopePolicy(nn.Module):
                 brake_buffer_risk=recovery.get('brake_buffer_risk', ''),
                 recovery_near_guard_pass=recovery.get('near_guard_pass', ''),
                 recovery_candidates=recovery.get('candidates', ''),
+                cooperation_mode=self.cooperation_mode, cooperation_neighbors=json.dumps(cooperation),
+                conditional_model_certified=conditional_certified,
+                baseline_adopted_clearance_m=float(baseline_adopted['lower_bound']),
+                baseline_status=baseline[0].status, baseline_command=json.dumps(baseline[0].action.tolist()),
+                conditional_fallback=conditional_fallback,
                 solve_ms=elapsed))
             times = adopted_check['rollout']['times']
             self.snapshots[env] = dict(generation=gen, step=step, status=status, certified=certified,
@@ -260,10 +319,15 @@ class TestingActionEnvelopePolicy(nn.Module):
                 before=before, after=after, neighbor_count=len(ids),
                 next_speed=float(predicted_motion[:2].norm()),
                 recovery=recovery,
+                conditional=conditional_only, cooperation=cooperation,
+                baseline_clearance=float(baseline_adopted['lower_bound']),
                 road_guard=road_checker is not None,
                 nominal_path=nominal_check['rollout']['path'].detach().cpu(),
                 adopted_path=adopted_check['rollout']['path'].detach().cpu(),
-                neighbor_paths=held_twist_rollout(other, twist, times).detach().cpu())
+                observed_neighbor_paths=(held_twist_rollout(other, twist, times).detach().cpu()
+                                         if prediction is not None and selected is not baseline else []),
+                neighbor_paths=(prediction['path'] if prediction is not None and selected is not baseline
+                                else held_twist_rollout(other, twist, times)).detach().cpu())
         td.set(('agents', 'action'), actions)
         return td
 
@@ -346,9 +410,13 @@ class TestingActionEnvelopePolicy(nn.Module):
 
         for path in snap['neighbor_paths']:
             line(path, (.6, .4, .7), 1)
+        for path in snap['observed_neighbor_paths']:
+            for i in range(0, len(path)-1, 3):
+                line(path[i:i+2], (.55, .55, .55), 1)
         for i in range(0, len(snap['nominal_path'])-1, 3):
             line(snap['nominal_path'][i:i+2], (1., .45, 0.), 3)
-        adopted_color = (.1, .3, 1.) if snap['certified'] else (.9, .05, .1)
+        adopted_color = ((.0, .6, .65) if snap['conditional'] else
+                         (.1, .3, 1.) if snap['certified'] else (.9, .05, .1))
         line(snap['adopted_path'], adopted_color, 3)
         for path, color in ((snap['nominal_path'], (1., .45, 0.)),
                              (snap['adopted_path'], adopted_color)):
@@ -362,12 +430,21 @@ class TestingActionEnvelopePolicy(nn.Module):
         height = self.scenario.viewer_size[1]
         font, spacing = (9, 15) if compact else (12, 22)
         clearance = lambda d: 'N/A' if math.isinf(d) else f'{d:+.3f}m'
-        lines = [f"A1 envelope rho=0 | {snap['status']} | decision t={snap['step'] * self.scenario.parameters.dt:.2f}s",
-                 'Orange dashed: nominal | Blue: adopted | Red: uncertified recovery',
+        assumption = 'rho=0' if self.cooperation_mode == 'none' else 'online z' if self.use_opinion else f'rho={self.fixed_rho:g}'
+        lines = [f"A1 envelope {assumption} | {snap['status']} | decision t={snap['step'] * self.scenario.parameters.dt:.2f}s",
+                 'Blue: observed-model pass | Cyan: assumes yielding | Red: recovery',
                  f"v {snap['nominal'][0]:.2f}->{snap['adopted'][0]:.2f}m/s; "
                  f"steer {math.degrees(snap['nominal'][1]):+.1f}->{math.degrees(snap['adopted'][1]):+.1f}deg",
                  f"Model clearance {clearance(snap['before'])}->{clearance(snap['after'])}; neighbors={snap['neighbor_count']}",
                  f"VMAS execution v3 | next speed={snap['next_speed']:.2f}m/s | road guard={'next tick' if snap['road_guard'] else 'inactive'}"]
+        if self.cooperation_mode != 'none':
+            lines.append(f"Adopted: observed clearance={clearance(snap['baseline_clearance'])}; "
+                         'purple=assumed neighbor, grey dashed=observed')
+            active = [r for r in snap['cooperation'] if r['requested_rho'] > 0]
+            for record in active[:3]:
+                z = 'N/A' if record['z'] is None else f"{record['z']:+.2f}"
+                lines.append(f"A1->A{record['agent']}: z={z}, rho={record['requested_rho']:.2f}, "
+                             f"achieved={record['achieved_rho']:.2f} [{record['reason']}]")
         if snap['recovery']:
             risk = snap['recovery']
             lines.append(f"Recovery risk {risk['brake_physical_risk']:.2g}->{risk['physical_risk']:.2g}; "

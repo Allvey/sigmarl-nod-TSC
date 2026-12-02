@@ -147,7 +147,8 @@ def execution_rollout(state, motion, commands, steering_state, model, *, horizon
 
 
 def execution_clearance(state, motion, commands, steering_state, other, twists, geometry,
-                        model, *, horizon=1., substep=.02, road_checker=None):
+                        model, *, horizon=1., substep=.02, road_checker=None,
+                        neighbor_prediction=None):
     """Swept circle clearance of execution paths and observed neighbor twists."""
     roll = execution_rollout(state, motion, commands, steering_state, model,
                              horizon=horizon, substep=substep)
@@ -159,7 +160,17 @@ def execution_clearance(state, motion, commands, steering_state, other, twists, 
     if not len(other):
         lower = commands.new_full(commands.shape[:-1], math.inf)
         return dict(lower_bound=lower, sampled=lower, road_pass=road_pass, rollout=roll)
-    neighbor_path = held_twist_rollout(other, twists, times)
+    if neighbor_prediction is None:
+        neighbor_path = held_twist_rollout(other, twists, times)
+    else:
+        neighbor_path = neighbor_prediction['path']
+        bound = neighbor_prediction['circle_acceleration_bound']
+        if (neighbor_path.shape != (len(other), len(times), 3)
+                or bound.shape != (len(other), len(times)-1, geometry['circles'])
+                or not torch.equal(neighbor_prediction['times'], times)
+                or not torch.isfinite(neighbor_path).all() or not torch.isfinite(bound).all()
+                or (bound < 0).any()):
+            raise ValueError('Invalid conditional neighbor trajectory/bound/time grid')
     other_offsets, _ = circle_offsets(neighbor_path[..., 2], geometry)
     other_centers = neighbor_path[..., None, :2] + other_offsets
     relative = other_centers[..., None, :, :] - centers[..., None, :, :, None, :]
@@ -170,9 +181,12 @@ def execution_clearance(state, motion, commands, steering_state, other, twists, 
     h = times.diff()
     omega = path[..., 2].diff(dim=-1) / h
     ego_m = omega.square()[..., None] * offsets[..., :-1, :, :].norm(dim=-1)
-    _, other_velocity, _ = circle_twist_kinematics(other, twists, geometry)
-    other_m = twists[:, 2].abs()[:, None] * other_velocity.norm(dim=-1)
-    relative_m = ego_m[..., None, :, :, None] + other_m[:, None, None, :]
+    if neighbor_prediction is None:
+        _, other_velocity, _ = circle_twist_kinematics(other, twists, geometry)
+        other_m = twists[:, 2].abs()[:, None] * other_velocity.norm(dim=-1)
+        relative_m = ego_m[..., None, :, :, None] + other_m[:, None, None, :]
+    else:
+        relative_m = ego_m[..., None, :, :, None] + bound[:, :, None, :]
     error = relative_m * h.square()[..., None, None] / 8
     threshold = 2*radius + geometry['buffer']
     pair_segment_lower = (chord-error).amin(dim=(-2, -1))-threshold
@@ -208,14 +222,16 @@ def recovery_metrics(evaluated, geometry, extra_margin=.005):
 def project_execution_action(state, motion, nominal, steering_state, other, twists, geometry,
                              model, *, previous=None, road_checker=None, horizon=1., substep=.02,
                              speed_count=21, steering_count=41, extra_margin=.005,
-                             max_steering_correction=math.radians(12), continuity_weight=.25):
+                             max_steering_correction=math.radians(12), continuity_weight=.25,
+                             neighbor_prediction=None):
     """Keep an admissible nominal; otherwise search gentle, same-direction actions.
 
     Positive nominal requests never acquire a reverse command. Nominal and prior
     requested commands define the correction/continuity cost, not a learned head.
     No grid certificate -> guarded, explicitly uncertified risk recovery.
     """
-    kwargs = dict(horizon=horizon, substep=substep, road_checker=road_checker)
+    kwargs = dict(horizon=horizon, substep=substep, road_checker=road_checker,
+                  neighbor_prediction=neighbor_prediction)
     check = lambda a: execution_clearance(state, motion, a, steering_state, other, twists,
                                          geometry, model, **kwargs)
     before = check(nominal)

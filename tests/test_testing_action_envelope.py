@@ -322,3 +322,83 @@ def test_overlay_has_distinct_paths_and_hides_stale_respawn_snapshot(tmp_path, m
         assert wrapper.render_geoms(0) == []
     finally:
         wrapper.close()
+
+
+@pytest.mark.parametrize('mode', ['zero', 'missing'])
+def test_opinion_zero_or_missing_cache_preserves_v3_actions(tmp_path, mode):
+    baseline, td, scenario = problem(tmp_path/'baseline', lateral=0.)
+    wrapper = TestingActionEnvelopePolicy(baseline.policy, scenario, tmp_path/'opinion',
+        speed_count=11, steering_count=21,
+        opinion=mode == 'missing', fixed_rho=0. if mode == 'zero' else None)
+    try:
+        expected = baseline(td.clone())['agents', 'action'].clone()
+        actual = wrapper(td.clone())['agents', 'action']
+        assert torch.equal(expected, actual)
+        assert wrapper.snapshots[0]['status'] == baseline.snapshots[0]['status']
+        assert not any(x['applied'] for x in wrapper.snapshots[0]['cooperation'])
+    finally:
+        baseline.close()
+        wrapper.close()
+
+
+def test_online_opinion_changes_only_a1_and_logs_conditional_status(tmp_path):
+    legacy, td, scenario = problem(tmp_path/'legacy')
+    wrapper = TestingActionEnvelopePolicy(legacy.policy, scenario, tmp_path/'online', opinion=True)
+    wrapper.geometry = dict(circles=3, length=.16, width=.08, buffer=.02)
+    info = td['agents', 'info']
+    info['nod_world_pos'][:] = tensor([[[-.2, 0.], [0., -.2]]])
+    info['nod_world_yaw'][:] = tensor([[0., math.pi/2]])
+    info['nod_world_vel'][:] = tensor([[[.4, 0.], [0., .2]]])
+    info['nod_actor_edge_context'] = torch.ones(1, 2, 1, 1, dtype=torch.float64)
+    for key in ('nod_actor_edge_mask', 'nod_actor_context_ready', 'nod_opinion_active', 'nod_edge_mask'):
+        info[key] = torch.ones(1, 2, 1, dtype=torch.bool)
+    info['nod_neighbor_generation'] = torch.zeros(1, 2, 1, dtype=torch.long)
+    try:
+        out = wrapper(td)
+        assert torch.equal(out['agents', 'action'][:, 1], wrapper.policy.actions[:, 1])
+        snap = wrapper.snapshots[0]
+        assert snap['status'] == 'conditional_kept' and not snap['certified']
+        assert snap['cooperation'][0]['opinion_valid']
+        assert snap['cooperation'][0]['z'] == 1 and snap['cooperation'][0]['applied']
+        wrapper.close()
+        with (tmp_path/'online'/'action_envelope.csv').open() as file:
+            row = next(csv.DictReader(file))
+        assert row['model_certified'] == 'False' and row['conditional_model_certified'] == 'True'
+        assert float(row['baseline_adopted_clearance_m']) < 0
+    finally:
+        legacy.close()
+        wrapper.close()
+
+
+def test_failed_conditional_projection_uses_original_v3_recovery(tmp_path, monkeypatch):
+    import utilities.testing_action_envelope as module
+    from utilities.nod_marl.action_envelope import ActionProjection
+    baseline, td, scenario = problem(tmp_path/'base', lateral=0.)
+    wrapper = TestingActionEnvelopePolicy(baseline.policy, scenario, tmp_path/'conditional',
+        fixed_rho=1., speed_count=11, steering_count=21)
+    original = module.project_execution_action
+    def prediction(*args, **kwargs):
+        # A synthetic hypothesis is enough to exercise the wrapper's routing;
+        # separate core tests verify its trajectory geometry and executability.
+        return {'path': torch.zeros(1, 1, 3)}, [dict(requested_rho=1., achieved_rho=1.,
+            applied=True, reason='test', command=[.2, 0.])]
+    def projection(*args, **kwargs):
+        result = original(*args, **{k: v for k, v in kwargs.items() if k != 'neighbor_prediction'})
+        if kwargs.get('neighbor_prediction') is not None:
+            bad = ActionProjection('emergency_brake', tensor([0., 0.]), 0., True,
+                                   -.1, 0., None, 'conditional_failed')
+            return (bad, *result[1:])
+        return result
+    monkeypatch.setattr(module, 'conditional_neighbors', prediction)
+    monkeypatch.setattr(module, 'project_execution_action', projection)
+    try:
+        expected = baseline(td.clone())['agents', 'action'].clone()
+        actual = wrapper(td.clone())['agents', 'action']
+        assert torch.equal(expected, actual)
+        assert wrapper.snapshots[0]['status'] == 'risk_recovery'
+        wrapper.close()
+        row = next(csv.DictReader((tmp_path/'conditional'/'action_envelope.csv').open()))
+        assert row['conditional_fallback'] == 'True' and row['model_certified'] == 'False'
+    finally:
+        wrapper.close()
+        baseline.close()

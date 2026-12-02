@@ -1,0 +1,47 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>意见与动作可行域 · 第四步</title>
+<style>
+body{margin:22px;background:#f5f7fa;color:#182532;font:15px system-ui}h1{font-size:25px;margin-bottom:8px}p{max-width:1100px;line-height:1.6}select,input{margin:8px}main{display:grid;grid-template-columns:repeat(3,minmax(290px,1fr));gap:16px}.panel{background:white;border:1px solid #dce3eb;border-radius:10px;padding:15px}canvas{width:100%;display:block}h2{font-size:20px;margin:0 0 8px}.stats{line-height:1.7;min-height:128px}.reason{font-size:12px;overflow-wrap:anywhere;color:#546578}.legend{display:flex;gap:16px;flex-wrap:wrap}.tag{border-left:12px solid;padding-left:6px}.blue{border-color:#215bc4}.cyan{border-color:#009ca5}.red{border-color:#d57470}#tip{min-height:24px;font-variant-numeric:tabular-nums}@media(max-width:960px){main{grid-template-columns:1fr}}
+</style>
+<h1>相同交通状态，只改变邻车合作假设</h1>
+<p>固定本车原动作：0.50 m/s、转角 0°。三列分别取 ρ=0、0.5、1；轨迹均来自带阻力的离散自行车执行模型。<b>青色仅代表假设邻车执行所求动作时通过，不能当成实际无碰撞保证。</b>邻车真实动作没有被修改。</p>
+<label>场景 <select id="case"></select></label><label>预测时刻 <input id="time" type="range" min="0" max="60" value="0"><span id="clock"></span></label>
+<div class="legend"><span class="tag blue">原运动外推下通过</span><span class="tag cyan">仅合作假设下通过</span><span class="tag red">未通过 / 恢复动作</span><span>灰虚线：邻车原外推；紫线：邻车合作假设；橙虚线：本车原动作</span></div>
+<p id="tip">将鼠标移到动作网格可查看两种预测下的净空下界。</p><main id="panels"></main>
+<p>网格横轴：车速指令（0–1 m/s）；纵轴：转角（−12°–12°）。这是离散候选集的车车净空检查，不包含道路约束或连续动作空间完备性保证。没有改变车身尺寸或安全缓冲。合作目标不可达时使用原运动外推，不假装对方已完成让行。不同转弯轨迹的可行域不保证随 ρ 单调扩大。</p>
+<script>
+const D=__DATA__;
+const colors=['#f4d7d5','#215bc4','#009ca5'];
+const select=document.getElementById('case'),slider=document.getElementById('time');
+D.cases.forEach((c,i)=>select.add(new Option(c.name,i)));
+function line(ctx,path,map,color,dash=[]){ctx.strokeStyle=color;ctx.lineWidth=2;ctx.setLineDash(dash);ctx.beginPath();path.forEach((p,i)=>{const q=map(p);i?ctx.lineTo(...q):ctx.moveTo(...q)});ctx.stroke();ctx.setLineDash([])}
+function body(ctx,p,map,color,scale,alpha=1){const q=map(p);ctx.save();ctx.globalAlpha=alpha;ctx.translate(...q);ctx.rotate(-p[2]);ctx.fillStyle=color;ctx.fillRect(-.08*scale,-.04*scale,.16*scale,.08*scale);ctx.restore()}
+function draw(){
+ const c=D.cases[+select.value],root=document.getElementById('panels');root.innerHTML='';
+ const points=c.panels.flatMap(p=>[p.ego_path,p.nominal_path,...p.observed_paths,...p.assumed_paths]).flat();
+ const xs=points.map(p=>p[0]),ys=points.map(p=>p[1]);
+ const xmin=Math.min(...xs)-.12,xmax=Math.max(...xs)+.12,ymin=Math.min(...ys)-.12,ymax=Math.max(...ys)+.12;
+ const scale=Math.min(370/(xmax-xmin),280/(ymax-ymin),400),cx=(xmin+xmax)/2,cy=(ymin+ymax)/2;
+ const map=p=>[200+(p[0]-cx)*scale,155-(p[1]-cy)*scale];
+ const k=+slider.value;document.getElementById('clock').textContent=c.panels[0].times[k].toFixed(2)+' s';
+ c.panels.forEach(p=>{
+  const panel=document.createElement('section');panel.className='panel';root.append(panel);
+  const info=p.diagnostics[0];
+  panel.innerHTML=`<h2>ρ = ${p.rho.toFixed(1)}</h2><div class="stats"><b>${p.status}</b><br>采用：${p.action[0].toFixed(2)} m/s，${(p.action[1]*180/Math.PI).toFixed(1)}°<br>净空：假设 ${p.clearance.toFixed(3)} m ／ 原外推 ${p.baseline_clearance.toFixed(3)} m<br>通过节点：${p.passed}，其中条件通过 ${p.conditional_nodes}<br>修正代价：${p.cost.toFixed(4)}；达到 ρ=${info.achieved_rho.toFixed(2)}</div><div class="reason">${info.reason}${p.fallback?'；条件投影失败，回退 v3':''}</div><canvas width="400" height="330"></canvas><canvas width="400" height="230"></canvas>`;
+  const [road,grid]=panel.querySelectorAll('canvas'),ctx=road.getContext('2d');
+  ctx.fillStyle='#fafbfc';ctx.fillRect(0,0,400,330);ctx.strokeStyle='#e0e5eb';ctx.lineWidth=1;
+  for(let x=-.6;x<.7;x+=.2){line(ctx,[[x,-.55],[x,.55]],map,'#e8edf2');line(ctx,[[-.67,x],[.67,x]],map,'#e8edf2')}
+  p.observed_paths.forEach(path=>{line(ctx,path,map,'#959fa8',[4,5]);body(ctx,path[k],map,'#959fa8',scale,.3)});
+  p.assumed_paths.forEach(path=>{line(ctx,path,map,'#8a56a4');body(ctx,path[k],map,'#8a56a4',scale)});
+  line(ctx,p.nominal_path,map,'#ed8c30',[5,5]);
+  const col=p.status.startsWith('conditional')?'#009ca5':['kept','projected'].includes(p.status)?'#215bc4':'#d34e52';
+  line(ctx,p.ego_path,map,col);body(ctx,p.ego_path[k],map,col,scale);
+  ctx.fillStyle='#526170';ctx.font='12px system-ui';ctx.fillText('车辆按同一比例绘制；轨迹表示预测而非已执行结果',12,319);
+  const gc=grid.getContext('2d'),left=40,top=15,w=340,h=175,nv=D.speeds.length,na=D.angles.length;
+  p.grid_class.forEach((v,i)=>{const s=Math.floor(i/na),a=i%na;gc.fillStyle=colors[v];gc.fillRect(left+s*w/nv,top+(na-1-a)*h/na,w/nv+.4,h/na+.4)});
+  function dot(speed,angle,color){gc.beginPath();gc.arc(left+(.5+speed*(nv-1))*w/nv,top+(.5+(1-(angle-D.angles[0])/(D.angles.at(-1)-D.angles[0]))*(na-1))*h/na,5,0,2*Math.PI);gc.fillStyle=color;gc.fill();gc.strokeStyle='white';gc.stroke()}
+  dot(.5,0,'#f39227');dot(...p.action,'#171d22');gc.fillStyle='#344351';gc.font='12px system-ui';gc.fillText('−12°',0,top+h);gc.fillText('+12°',0,top+10);gc.fillText('0',left,210);gc.fillText('速度指令 m/s             1',left+100,210);gc.fillText('橙：原动作  黑：采用动作',left,226);
+  grid.onmousemove=e=>{const r=grid.getBoundingClientRect(),x=(e.clientX-r.left)*400/r.width,y=(e.clientY-r.top)*230/r.height;const s=Math.floor((x-left)/w*nv),a=na-1-Math.floor((y-top)/h*na);if(s<0||s>=nv||a<0||a>=na)return;const i=s*na+a;document.getElementById('tip').textContent=`ρ=${p.rho}：速度 ${D.speeds[s].toFixed(2)} m/s，转角 ${(D.angles[a]*180/Math.PI).toFixed(1)}°；假设净空 ${p.grid_lower[i].toFixed(4)} m，原外推净空 ${p.baseline_lower[i].toFixed(4)} m（通过阈值 0.005 m）`;};
+ });
+}
+slider.max=D.cases[0].panels[0].times.length-1;select.onchange=draw;slider.oninput=draw;draw();
+</script></html>
