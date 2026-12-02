@@ -2,7 +2,7 @@
 import torch
 
 from .barrier import aligned_opinions
-from .dgppo import opinion_alpha
+from .dgppo import opinion_alpha, safety_ramp
 
 
 @torch.no_grad()
@@ -35,8 +35,9 @@ def opinion_alpha_lines(td, manager, *, agent_index=0, env_index=0, decision_tim
     coefficients = details = value = None
     if opinion_mode and value_ready:
         value = manager.model(state)
+        span = p.dgppo_alpha_span * (safety_ramp(manager) if getattr(p, 'dgppo_opinion_ramp', False) else 1.)
         coefficients, details = opinion_alpha(
-            snapshot, state, value, alpha=p.dgppo_alpha, span=p.dgppo_alpha_span,
+            snapshot, state, value, alpha=p.dgppo_alpha, span=span,
             gain=p.dgppo_alpha_gain, deadzone=p.dgppo_opinion_deadzone,
             max_variance=getattr(p, 'dgppo_opinion_max_variance', None),
             min_ttc=getattr(p, 'dgppo_opinion_min_ttc', 0.))
@@ -87,4 +88,9 @@ def opinion_alpha_lines(td, manager, *, agent_index=0, env_index=0, decision_tim
                 suffix = ("  A_RL=N/A" if getattr(p, "nod_evidence_gate_target", "evidence") == "attention"
                           else "  beta=N/A")
         lines.append(f"A{agent_index + 1} -> A{j + 1}  z={z}  alpha={alpha}  [{reason}]" + suffix)
+    if getattr(p, 'safety_value_opinion_context', False) and value_ready:
+        if value is None:
+            value = manager.model(state)
+        lines.append(f"Physical road: g={float(state['g'][0, agent_index, -2]):+.3f}"
+                     f"  V={float(value[0, agent_index, -2]):+.3f}")
     return lines

@@ -1,6 +1,7 @@
 """Lane-contact tolerance without changing the vehicle or observation geometry."""
 import math
 import json
+import hashlib
 from pathlib import Path
 
 import torch
@@ -56,6 +57,43 @@ class RoadBoundaryCollision:
         if asset.get("coordinates") != "simulation_world":
             raise ValueError("Road collision asset must use simulation world coordinates")
         return cls(asset["collision_regions"], device=device)
+
+    @classmethod
+    def from_scenario(cls, scenario_type, device="cpu"):
+        from utilities.constants import SCENARIOS
+        name = Path(SCENARIOS[scenario_type]["map_path"]).stem
+        root = Path(__file__).resolve().parents[1]
+        path = root/f"assets/maps/physical/{name}.json"
+        asset = json.loads(path.read_text())
+        source = root/SCENARIOS[scenario_type]['map_path']
+        if asset.get('source_sha256') != hashlib.sha256(source.read_bytes()).hexdigest():
+            raise ValueError(f'Physical road asset is stale for {scenario_type}; rebuild it')
+        return cls.from_asset(path, device)
+
+    @torch.no_grad()
+    def clearance(self, vertices):
+        """Signed body-to-curb separation, metres; nonpositive on contact.
+
+        Exact segment separation when contained. On violation the negative
+        separation is a risk proxy, not an exact penetration depth. Containment
+        and intersections use the same test as collision counting.
+        """
+        shape = vertices.shape[:-2]
+        bodies = vertices[..., :4, :].reshape(-1, 4, 2)
+        values = []
+        def distance(points, a, b):
+            v = b-a
+            offset = points-a
+            t = (offset*v).sum(-1)/v.square().sum(-1).clamp_min(1e-12)
+            return torch.linalg.vector_norm(offset-t.clamp(0, 1).unsqueeze(-1)*v, dim=-1)
+        for body in bodies.split(32):
+            a, b = self.start[None, None], self.end[None, None]
+            d1 = distance(body[:, :, None], a, b).amin((-1, -2))
+            d2 = distance(self.start[None, None], body[:, :, None],
+                          body.roll(-1, 1)[:, :, None]).amin((-1, -2))
+            sep = torch.minimum(d1, d2)
+            values.append(torch.where(self._check(body), -sep.clamp_min(1e-6), sep))
+        return torch.cat(values).reshape(shape) if values else vertices.new_empty(shape)
 
     @staticmethod
     def _cross(a, b):

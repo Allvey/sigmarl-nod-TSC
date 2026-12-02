@@ -1,5 +1,12 @@
 # Experiment index
 
+## New policy-rollout Safety candidate
+
+The isolated 250+70 from-scratch branch uses 8 vehicles, physical pavement
+boundaries, causal NOD history/opinion-conditioned Value and ramped safety PPO.
+It has not replaced the fixed benchmark checkpoints. Commands and outputs are in
+[the policy-rollout training guide](docs/current/POLICY_ROLLOUT_SAFETY_FROM_SCRATCH.md).
+
 ## Current evaluation selection
 
 `python utilities/evaluation_tase26.py` now compares the fixed NOD error-scale

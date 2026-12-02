@@ -846,6 +846,8 @@ class Parameters:
         safety_minibatch_size: int = 512,
         safety_safe_distance: float = 0.25,
         safety_boundary_margin: float = 0.01,
+        road_safety_geometry: str = "legacy",
+        safety_road_scale: Optional[float] = None,
         # Stage 7: opt in explicitly; old saved configurations remain compatible.
         is_using_safety_constraint: bool = False,
         safety_constraint_warmup_batches: int = 10,
@@ -861,6 +863,7 @@ class Parameters:
         # Stage 8A: opt-in shadow State Value; no change to the Actor objective.
         is_using_safety_value_shadow: bool = False,
         safety_value_hidden_dim: int = 64,
+        safety_value_opinion_context: bool = False,
         safety_value_lr: float = 3e-4,
         safety_value_gamma: float = 0.99,
         safety_value_target_tau: float = 0.05,
@@ -896,6 +899,7 @@ class Parameters:
         dgppo_penalty_scale: float = 1.0,
         dgppo_penalty_cap: Optional[float] = None,
         dgppo_ramp_batches: int = 0,
+        dgppo_opinion_ramp: bool = False,
         # Optional sampled-action penalty; separate from Value/barrier targets.
         is_using_action_envelope_training: bool = False,
         action_envelope_weight: float = 0.1,
@@ -1045,7 +1049,8 @@ class Parameters:
             envelope_shadow_only = is_using_action_envelope_training and not is_using_safety_constraint
             if (safety_control_mode != 'dgppo'
                     or (not envelope_shadow_only and (not is_using_safety_constraint
-                        or dgppo_weight <= 0 or safety_barrier_warmup_batches < 1))
+                        or dgppo_weight <= 0 or (safety_barrier_warmup_batches < 1
+                            and not (safety_value_opinion_context and safety_barrier_warmup_batches == 0))))
                     or is_using_prioritized_marl or is_prb or not is_using_safety_value_shadow
                     or (not is_load_model and not training_init_checkpoint)):
                 raise ValueError('Fine-tuning requires a pinned initialization, shadow Value, no priority replay, '
@@ -1145,6 +1150,16 @@ class Parameters:
         self.safety_minibatch_size = safety_minibatch_size
         self.safety_safe_distance = safety_safe_distance
         self.safety_boundary_margin = safety_boundary_margin
+        if road_safety_geometry not in {"legacy", "physical"}:
+            raise ValueError("road_safety_geometry must be legacy or physical")
+        if safety_road_scale is not None and (not math.isfinite(safety_road_scale) or safety_road_scale <= 0):
+            raise ValueError("safety_road_scale must be finite and positive")
+        if safety_value_opinion_context and not (is_using_nod_actor and is_using_nod_opinion):
+            raise ValueError("Opinion-conditioned Value requires the causal NOD Actor cache")
+        self.road_safety_geometry = road_safety_geometry
+        self.safety_road_scale = safety_road_scale
+        self.safety_value_opinion_context = safety_value_opinion_context
+        self.dgppo_opinion_ramp = dgppo_opinion_ramp
         self.is_using_safety_value_shadow = is_using_safety_value_shadow
         self.safety_value_hidden_dim = safety_value_hidden_dim
         self.safety_value_lr = safety_value_lr
@@ -1495,7 +1510,9 @@ class Parameters:
         if training_checkpoint_preupdate and not (
             ((nod_evidence_gate_mode == "ppo" and nod_evidence_gate_target == "attention")
              or (nod_evidence_gate_mode == "fixed" and dgppo_nod and nod_training_mode == "joint"))
-            and nod_freeze_training and safety_training_mode == "finetune"
+            and ((nod_freeze_training and safety_training_mode == "finetune")
+                 or (safety_value_opinion_context and nod_training_mode == "joint"
+                     and safety_training_mode == "scratch"))
             and is_save_intermediate_model and not is_continue_train
         ):
             raise ValueError("Scored pre-update checkpoints require fresh fixed-NOD or shared-A fine-tuning with intermediate saving")

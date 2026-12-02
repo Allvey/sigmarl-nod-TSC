@@ -422,6 +422,10 @@ class ScenarioRoadTraffic(BaseScenario):
                 SCENARIOS[self.parameters.scenario_type]["geometry_asset_path"], device=device)
             if self.road_collision_mode == "road_edges" else None
         )
+        self.physical_road_safety = self.parameters.road_safety_geometry == 'physical'
+        if self.physical_road_safety:
+            self.road_boundary_collision = RoadBoundaryCollision.from_scenario(
+                self.parameters.scenario_type, device=device)
 
         cprint("[INFO] Map parsed.", "blue")
         # Determine the maximum number of points on the reference path
@@ -1638,6 +1642,10 @@ class ScenarioRoadTraffic(BaseScenario):
             dim=-1,
         )
 
+        if self.physical_road_safety:
+            self.distances.boundaries[env_j, i_agent] = self.road_boundary_collision.clearance(
+                self.vertices[env_j, i_agent])
+
         # Get the short-term reference paths
         (
             self.ref_paths_agent_related.short_term[env_j, i_agent],
@@ -2161,6 +2169,10 @@ class ScenarioRoadTraffic(BaseScenario):
             ),
             dim=-1,
         )
+
+        if self.physical_road_safety:
+            self.distances.boundaries[:, agent_index] = self.road_boundary_collision.clearance(
+                self.vertices[:, agent_index])
 
     def _update_state_after_rewarding(self, agent_index):
         """
@@ -3086,6 +3098,8 @@ class ScenarioRoadTraffic(BaseScenario):
                 self.distances.left_boundaries.amin(-1),
                 self.distances.right_boundaries.amin(-1),
             )
+            if self.physical_road_safety:
+                clearance = self.distances.boundaries
             margins = safety_margins(
                 nod_positions, clearance,
                 self.collisions.with_agents.any(-1) | self.collisions.with_lanelets,
@@ -3093,6 +3107,9 @@ class ScenarioRoadTraffic(BaseScenario):
                 self.parameters.safety_boundary_margin,
                 geometry=geometry_options(self.parameters), yaws=nod_yaws.squeeze(-1),
             )
+            if self.physical_road_safety and self.parameters.safety_road_scale is not None:
+                margins[..., 1] = ((self.parameters.safety_boundary_margin-clearance)
+                                   / self.parameters.safety_road_scale).clamp_min(-1)
             safety_fields["safety_margins"] = margins[:, agent_index]
 
         deadlock_fields = {}

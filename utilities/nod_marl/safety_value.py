@@ -133,7 +133,8 @@ def isolated_rng(state):
             np.random.set_state(outer_numpy)
 
 
-def value_state(td, observation_key, safe_distance, *, local_sensing_range=None, geometry=None):
+def value_state(td, observation_key, safe_distance, *, local_sensing_range=None, geometry=None,
+                opinion_context_dim=0):
     """Build current-state-only features and dimensionless physical labels."""
     info = td.get(("agents", "info"))
     pair = info.get("nod_pair_features").detach()
@@ -175,8 +176,13 @@ def value_state(td, observation_key, safe_distance, *, local_sensing_range=None,
         generation.unsqueeze(-1).expand(*generation.shape, 2),
     ], -1)
     node = torch.cat([td.get(observation_key).detach(), margins[..., 1:3]], -1)
-    return dict(pair=dense_pair, node=node, mask=mask, valid=valid, g=g,
-                ego_gen=ego_gen, other_gen=other_gen)
+    state = dict(pair=dense_pair, node=node, mask=mask, valid=valid, g=g,
+                 ego_gen=ego_gen, other_gen=other_gen)
+    if opinion_context_dim:
+        from .value_context import dense_value_context
+        context = dense_value_context(td, state, opinion_context_dim)
+        state['pair'] = torch.cat((dense_pair, context), -1)
+    return state
 
 
 def same_entities(left, right):
@@ -247,9 +253,10 @@ def discounted_max_targets(current, following, next_value, done, gamma):
 class PairSafetyValue(nn.Module):
     """Shared pair encoder + local masked mean; independent of vehicle count."""
 
-    def __init__(self, observation_dim, width):
+    def __init__(self, observation_dim, width, opinion_context_dim=0):
         super().__init__()
-        self.edge = nn.Sequential(nn.Linear(NOD_PAIR_FEATURE_DIM, width), nn.Tanh())
+        edge_dim = NOD_PAIR_FEATURE_DIM + (opinion_context_dim+1 if opinion_context_dim else 0)
+        self.edge = nn.Sequential(nn.Linear(edge_dim, width), nn.Tanh())
         self.node = nn.Sequential(nn.Linear(observation_dim + 2, width), nn.Tanh())
         self.pair_head = nn.Sequential(nn.Linear(3 * width, width), nn.Tanh(), nn.Linear(width, 1))
         self.local_head = nn.Sequential(nn.Linear(2 * width, width), nn.Tanh(), nn.Linear(width, 2))
@@ -358,6 +365,9 @@ class SafetyValueManager:
         self.enabled = bool(getattr(parameters, "is_using_safety_value_shadow", False))
         self.parameters, self.observation_key = parameters, observation_key
         self.dgppo = parameters.safety_control_mode == "dgppo"
+        from .opinion import NODOpinionModel
+        self.opinion_context_dim = (parameters.nod_hidden_dim + NODOpinionModel.risk_dim + 2
+                                   if parameters.safety_value_opinion_context else 0)
         self.observed_floor_steps = (
             max(1, round(parameters.safety_value_observed_floor_seconds / parameters.dt))
             if parameters.safety_value_observed_floor_seconds else 0)
@@ -508,6 +518,17 @@ class SafetyValueManager:
                     attention_rule="same_ppo_A_in_self_amplification_evidence_and_actor_context",
                 )
         self.model = self.target = self.optimizer = None
+        if self.opinion_context_dim:
+            self.contract['opinion_context'] = dict(
+                version=1, dim=self.opinion_context_dim, availability=True,
+                source='detached_causal_gru_risk_attention_z',
+                successor='continuous_next_root_or_private_final_update')
+        if parameters.road_safety_geometry == 'physical':
+            self.contract['road_geometry'] = dict(version=1, mode='physical_union',
+                scale=parameters.safety_road_scale, geometry='assets/maps/physical',
+                clearance='signed_body_curb_separation')
+        if parameters.dgppo_opinion_ramp:
+            self.barrier_contract['opinion_ramp'] = 'same_linear_ramp_as_safety_weight'
         if parameters.reward_profile != "legacy":
             self.contract["reward_profile"] = parameters.reward_profile
         if parameters.reward_profile == "cbf_vehicle":
@@ -542,7 +563,8 @@ class SafetyValueManager:
         if not self.enabled:
             return
         with isolated_rng({"seed": int(parameters.seed or 0) ^ 0x38564E45}):
-            self.model = PairSafetyValue(observation_dim, parameters.safety_value_hidden_dim).to(parameters.device)
+            self.model = PairSafetyValue(observation_dim, parameters.safety_value_hidden_dim,
+                                        self.opinion_context_dim).to(parameters.device)
         self.target = None if self.dgppo else copy.deepcopy(self.model).requires_grad_(False).eval()
         self.optimizer = torch.optim.Adam(self.model.parameters(), lr=parameters.safety_value_lr)
         self.generator = torch.Generator(device="cpu").manual_seed(int(parameters.seed or 0) ^ 0x38564F50)
@@ -551,7 +573,8 @@ class SafetyValueManager:
         from .vehicle_geometry import geometry_options
         return value_state(td, self.observation_key, self.parameters.safety_safe_distance,
                            local_sensing_range=self.parameters.nod_sensing_range if self.dgppo else None,
-                           geometry=geometry_options(self.parameters))
+                           geometry=geometry_options(self.parameters),
+                           opinion_context_dim=self.opinion_context_dim)
 
     @torch.no_grad()
     def predict(self, td):
@@ -682,6 +705,10 @@ class SafetyValueManager:
         barrier_changed = checkpoint.get('barrier_contract') != self.barrier_contract
         self.barrier_fit_batches = (checkpoint.get('barrier_fit_batches', 0)
                                    if load_optimizer and not barrier_changed and not loss_changed else 0)
+        if not load_optimizer and self.parameters.dgppo_opinion_ramp:
+            # Testing HUD must describe the scored bundle's alpha schedule.
+            # The explicit fine-tuning initializer resets this counter later.
+            self.barrier_fit_batches = checkpoint.get('barrier_fit_batches', 0)
         if load_optimizer:
             if not loss_changed:
                 self.optimizer.load_state_dict(checkpoint["optimizer"])
@@ -759,6 +786,9 @@ class DeterministicSafetySampler:
             self.nod.reset_online_state()
             start = time.monotonic()
             rollout = self.env.rollout(self.steps, self.policy, break_when_any_done=False)
+            if self.manager.opinion_context_dim:
+                from .value_context import prepare_value_successors
+                prepare_value_successors(rollout, self.policy)
             self.last_metrics = {}
             if self.starts is not None:
                 normal = (torch.arange(rollout.shape[0], device=rollout.device)

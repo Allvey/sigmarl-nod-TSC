@@ -154,6 +154,13 @@ def dgppo_advantage(task, current, following, value, next_value, *, dt, alpha, e
                                    recovery=(value > 0) & valid)
 
 
+def safety_ramp(manager):
+    p = manager.parameters
+    batches = getattr(p, 'dgppo_ramp_batches', 0)
+    return (min(1., max(0., (manager.barrier_fit_batches-p.safety_barrier_warmup_batches+1)
+                           / batches)) if batches else 1.)
+
+
 @torch.no_grad()
 def prepare_dgppo_advantage(manager, td, advantage_key):
     p = manager.parameters
@@ -164,9 +171,7 @@ def prepare_dgppo_advantage(manager, td, advantage_key):
     ready = enabled and manager.barrier_fit_batches >= p.safety_barrier_warmup_batches
     progress = manager.rollouts / max(p.n_iters, 1)
     weight = p.dgppo_weight * (2 ** (int(progress >= .5) + int(progress >= .75)) if p.dgppo_schedule else 1)
-    ramp_batches = getattr(p, 'dgppo_ramp_batches', 0)
-    ramp = (min(1., max(0., (manager.barrier_fit_batches - p.safety_barrier_warmup_batches + 1)
-                        / ramp_batches)) if ramp_batches else 1.)
+    ramp = safety_ramp(manager)
     weight *= ramp
     penalty_options = dict(penalty_scale=getattr(p, 'dgppo_penalty_scale', 1.),
                            penalty_cap=getattr(p, 'dgppo_penalty_cap', None), gate_strength=ramp)
@@ -208,16 +213,18 @@ def prepare_dgppo_advantage(manager, td, advantage_key):
         road_recovery_alpha=p.dgppo_road_alpha_recovery,
     )
     alpha = fixed_alpha
+    opinion_span = p.dgppo_alpha_span * (ramp if getattr(p, 'dgppo_opinion_ramp', False) else 1.)
+    metrics['opinion_alpha_effective_span'] = opinion_span
     if opinion_mode:
         if future_lower_mode:
             alpha, opinion_info = future_lower_alpha(
-                td, current, value, alpha=alpha, span=p.dgppo_alpha_span,
+                td, current, value, alpha=alpha, span=opinion_span,
                 gain=p.dgppo_alpha_gain,
                 threshold=p.nod_future_relax_threshold,
             )
         else:
             alpha, opinion_info = opinion_alpha(td, current, value, alpha=alpha,
-                                                span=p.dgppo_alpha_span, gain=p.dgppo_alpha_gain,
+                                                span=opinion_span, gain=p.dgppo_alpha_gain,
                                                 deadzone=p.dgppo_opinion_deadzone,
                                                 max_variance=getattr(p, 'dgppo_opinion_max_variance', None),
                                                 min_ttc=getattr(p, 'dgppo_opinion_min_ttc', 0.))

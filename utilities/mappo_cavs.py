@@ -969,6 +969,9 @@ def mappo_cavs(parameters: Parameters):
     aligned_best_score = -math.inf
     try:
         for tensordict_data in collector:
+            if parameters.safety_value_opinion_context:
+                from utilities.nod_marl.value_context import prepare_value_successors
+                prepare_value_successors(tensordict_data, policy)
             # Snapshot the same pre-PPO policy on an isolated deterministic rollout.
             shadow_data, shadow_seconds = shadow_sampler.collect() if shadow_sampler else (None, 0.)
             tensordict_data.set(
@@ -1639,7 +1642,7 @@ def mappo_cavs(parameters: Parameters):
         if shadow_sampler:
             shadow_sampler.close()
 
-    if candidate_only or auxiliary_only or value_only:
+    if candidate_only or auxiliary_only or value_only or parameters.safety_value_opinion_context:
         # Candidate quality is independent of the frozen behavior reward, so
         # keep the complete diagnostics without selecting NOD by that reward.
         save_data.episode_reward_mean_list = episode_reward_mean_list
@@ -1652,8 +1655,19 @@ def mappo_cavs(parameters: Parameters):
         save_data.safety_value_metrics_list = safety_value_metrics_list
         if episode_reward_mean_list:
             parameters.episode_reward_mean_current = episode_reward_mean_list[-1]
-        save(parameters=parameters, save_data=save_data)
-        if auxiliary_only or value_only:
+        if not parameters.safety_value_opinion_context:
+            save(parameters=parameters, save_data=save_data)
+        if auxiliary_only or value_only or parameters.safety_value_opinion_context:
+            if parameters.safety_value_opinion_context:
+                save_data.checkpoint_selection = dict(
+                    weights_timing='after_final_optimization',
+                    reward_source='last_rollout_before_final_optimization_not_final_model_score',
+                    completed_iterations=len(episode_reward_mean_list),
+                    initialization=parameters.training_init_checkpoint,
+                    bundle='final_policy_critic_nod_safety_value',
+                    road_geometry=parameters.road_safety_geometry,
+                    value_context='causal_opinion_history',
+                )
             with open(parameters.where_to_save + 'final_data.json', 'w') as handle:
                 json.dump(save_data.to_dict(), handle, indent=4)
 

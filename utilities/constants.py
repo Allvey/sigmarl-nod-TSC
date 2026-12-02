@@ -160,7 +160,7 @@ SCENARIOS = {
         "scale": 0.8e5,  # Scale the map
     },
     "intersection_1": {
-        "map_path": "intersection_1.osm",
+        "map_path": "assets/maps/intersection_1.osm",
         "n_agents": 6,
         "name": "Intersection 1",
         "reference_paths_ids": [

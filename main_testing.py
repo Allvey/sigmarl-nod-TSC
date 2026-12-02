@@ -260,7 +260,10 @@ try:
                            prediction_audit=_safe_json(prediction_audit.settings()) if prediction_audit else None,
                            observation_noise=parameters.is_add_noise,
                            lane_collision_margin=SCENARIOS[parameters.scenario_type].get("lane_collision_margin", 0.),
-                           road_collision_mode=SCENARIOS[parameters.scenario_type].get("road_collision_mode", "reference_lane")),
+                           road_safety_geometry=parameters.road_safety_geometry,
+                           safety_road_scale=parameters.safety_road_scale,
+                           road_collision_mode=('physical_union' if parameters.road_safety_geometry == 'physical'
+                               else SCENARIOS[parameters.scenario_type].get("road_collision_mode", "reference_lane"))),
                       setup_file, indent=2)
         if rule_fraction is not None or rule_vehicles:
             with open(os.path.join(test_output, "rule_setup.json"), "w") as setup_file:
