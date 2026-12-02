@@ -344,3 +344,28 @@ def minimum_motion_brake(state, motion, steering, steering_state, model):
     commands = torch.stack((speed, steering.expand_as(speed)), -1)
     _, next_motion, controls = execution_step(state, motion, commands, steering_state, model)
     return controls[next_motion[..., :2].square().sum(-1).argmin()]
+
+
+def aligned_path_clearance(ego_path, other_path, other_acceleration, times, geometry):
+    """Swept lower bound for corresponding trajectory pairs, in metres.
+
+    Shape [pairs,time,pose]. Uses the same chord/curvature bound as
+    execution_clearance; neighbors are aligned instead of Cartesian broadcast.
+    """
+    if (ego_path.shape != other_path.shape or ego_path.shape[-1] != 3
+            or other_acceleration.shape != (len(ego_path), len(times)-1, geometry['circles'])):
+        raise ValueError('Invalid aligned path/curvature shapes')
+    ego_offsets, radius = circle_offsets(ego_path[..., 2], geometry)
+    other_offsets, _ = circle_offsets(other_path[..., 2], geometry)
+    ego_centers = ego_path[..., None, :2]+ego_offsets
+    other_centers = other_path[..., None, :2]+other_offsets
+    relative = other_centers[:, :, None]-ego_centers[:, :, :, None]
+    start = relative[:, :-1]
+    change = relative[:, 1:]-start
+    fraction = (-(start*change).sum(-1)/change.square().sum(-1).clamp_min(1e-24)).clamp(0, 1)
+    chord = (start+fraction[..., None]*change).norm(dim=-1)
+    h = times.diff()
+    omega = ego_path[..., 2].diff(dim=-1)/h
+    ego_acceleration = omega.square()[..., None]*ego_offsets[:, :-1].norm(dim=-1)
+    error = (ego_acceleration[..., :, None]+other_acceleration[..., None, :])*h[None, :, None, None].square()/8
+    return (chord-error).amin(dim=(-3, -2, -1))-(2*radius+geometry['buffer'])

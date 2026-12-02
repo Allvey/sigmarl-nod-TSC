@@ -896,6 +896,16 @@ class Parameters:
         dgppo_penalty_scale: float = 1.0,
         dgppo_penalty_cap: Optional[float] = None,
         dgppo_ramp_batches: int = 0,
+        # Optional sampled-action penalty; separate from Value/barrier targets.
+        is_using_action_envelope_training: bool = False,
+        action_envelope_weight: float = 0.1,
+        action_envelope_horizon: float = 1.0,
+        action_envelope_substep: float = 0.02,
+        action_envelope_scale: float = 0.1,
+        action_envelope_cap: float = 1.0,
+        action_envelope_chunk_size: int = 128,
+        action_envelope_ramp_batches: int = 5,
+        action_envelope_task_mode: str = "additive",
         safety_barrier_kappa: float = 0.05,
         safety_barrier_road_kappa: float = 0.05,
         safety_barrier_nu: float = 1.0,
@@ -1032,11 +1042,14 @@ class Parameters:
         self.safety_finetune_lr = safety_finetune_lr
         self.safety_finetune_target_kl = safety_finetune_target_kl
         if safety_training_mode == 'finetune':
-            if (safety_control_mode != 'dgppo' or not is_using_safety_constraint or dgppo_weight <= 0
+            envelope_shadow_only = is_using_action_envelope_training and not is_using_safety_constraint
+            if (safety_control_mode != 'dgppo'
+                    or (not envelope_shadow_only and (not is_using_safety_constraint
+                        or dgppo_weight <= 0 or safety_barrier_warmup_batches < 1))
                     or is_using_prioritized_marl or is_prb or not is_using_safety_value_shadow
-                    or safety_barrier_warmup_batches < 1
                     or (not is_load_model and not training_init_checkpoint)):
-                raise ValueError('Safety fine-tuning requires a pinned DGPPO initialization, positive warmup, and no priority replay')
+                raise ValueError('Fine-tuning requires a pinned initialization, shadow Value, no priority replay, '
+                                 'and either physical DGPPO with positive warmup or action-envelope-only control')
             # A fine-tuning LR deliberately takes precedence over the PPO profile.
             lr = safety_finetune_lr
             lr_min = min(lr_min, lr)
@@ -1240,6 +1253,37 @@ class Parameters:
         self.safety_barrier_kappa_min = safety_barrier_kappa_min
         self.safety_barrier_kappa_max = safety_barrier_kappa_max
         self.nod_freeze_training = nod_freeze_training
+        self.is_using_action_envelope_training = is_using_action_envelope_training
+        self.action_envelope_weight = action_envelope_weight
+        self.action_envelope_horizon = action_envelope_horizon
+        self.action_envelope_substep = action_envelope_substep
+        self.action_envelope_scale = action_envelope_scale
+        self.action_envelope_cap = action_envelope_cap
+        self.action_envelope_chunk_size = action_envelope_chunk_size
+        self.action_envelope_ramp_batches = action_envelope_ramp_batches
+        self.action_envelope_task_mode = action_envelope_task_mode
+        if (type(is_using_action_envelope_training) is not bool
+                or not math.isfinite(action_envelope_weight) or action_envelope_weight < 0
+                or not all(math.isfinite(v) and v > 0 for v in
+                           (action_envelope_horizon, action_envelope_substep,
+                            action_envelope_scale, action_envelope_cap))
+                or (is_using_action_envelope_training and action_envelope_horizon < dt)
+                or type(action_envelope_chunk_size) is not int or action_envelope_chunk_size < 1
+                or type(action_envelope_ramp_batches) is not int or action_envelope_ramp_batches < 0
+                or action_envelope_task_mode not in {"additive", "gated"}):
+            raise ValueError('Invalid action envelope training parameters')
+        if is_using_action_envelope_training and (
+                safety_control_mode != 'dgppo' or not is_using_safety_value_shadow
+                or (is_using_safety_constraint and dgppo_weight <= 0)
+                or (not is_using_safety_constraint and (dgppo_weight != 0 or action_envelope_weight <= 0))
+                or (action_envelope_task_mode == 'gated' and is_using_safety_constraint)
+                or dgppo_opinion_alpha or not dgppo_nod or not nod_freeze_training
+                or nod_training_mode != 'joint' or nod_evidence_gate_mode != 'fixed'
+                or is_prb or is_using_prioritized_marl):
+            raise ValueError('Action envelope training requires frozen local NOD, shadow Value, '
+                             'fixed evidence gate and ordinary on-policy PPO; physical DGPPO must '
+                             'be fixed-alpha with positive weight, or disabled with zero weight; '
+                             'geometric task gating requires shadow-only Value')
         if nod_training_mode not in {"joint", "candidate_only", "auxiliary_only", "value_only"}:
             raise ValueError("nod_training_mode must be joint, candidate_only, auxiliary_only or value_only")
         if nod_training_mode == "auxiliary_only" and (

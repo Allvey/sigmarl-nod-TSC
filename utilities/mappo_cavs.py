@@ -96,7 +96,8 @@ from utilities.nod_marl.safety import SafetyCriticManager
 from utilities.nod_marl.deadlock import DeadlockCriticManager
 from utilities.nod_marl.safety_value import SafetyValueManager, DeterministicSafetySampler
 from utilities.nod_marl.barrier import prepare_barrier_advantage
-from utilities.nod_marl.finetune import actor_warmup_frozen, approximate_policy_kl
+from utilities.nod_marl.envelope_training import ActionEnvelopeTraining
+from utilities.nod_marl.finetune import actor_warmup_batches, actor_warmup_frozen, approximate_policy_kl
 from utilities.nod_marl.gate_training import ordered_gate_windows, freeze_actor_body_gradients
 from utilities.nod_marl.checkpointing import snapshot_state, write_scored_checkpoint
 
@@ -757,6 +758,7 @@ def mappo_cavs(parameters: Parameters):
                 priority_module.critic.load_state_dict(torch.load(PATH_PRIORITY_CRITIC))
 
     candidate_only = getattr(parameters, "nod_training_mode", "joint") == "candidate_only"
+    envelope_training = ActionEnvelopeTraining(parameters, scenario)
     auxiliary_only = parameters.nod_training_mode == 'auxiliary_only'
     value_only = parameters.nod_training_mode == 'value_only'
     if parameters.nod_freeze_training:
@@ -1005,6 +1007,8 @@ def mappo_cavs(parameters: Parameters):
                 candidate_only
                 or actor_warmup_frozen(parameters, safety_value_manager)
             )
+            envelope_metrics = envelope_training.prepare(
+                tensordict_data, loss_module.tensor_keys.advantage, actor_active=not freeze_actor)
             finetune = parameters.safety_training_mode == 'finetune'
             kl_stopped = False
             ppo_updates = 0
@@ -1027,7 +1031,7 @@ def mappo_cavs(parameters: Parameters):
                 scored_reward = float(tensordict_data.get(
                     ("next", "agents", "episode_reward"))[score_done].mean())
                 scored_best = math.isfinite(scored_reward) and scored_reward > aligned_best_score
-                control_batch = pbar.n + 1 - parameters.safety_barrier_warmup_batches
+                control_batch = pbar.n + 1 - actor_warmup_batches(parameters)
                 interval = parameters.training_checkpoint_interval
                 scored_periodic = bool(math.isfinite(scored_reward) and interval
                                        and control_batch > 0 and control_batch % interval == 0)
@@ -1050,7 +1054,7 @@ def mappo_cavs(parameters: Parameters):
                         phase="A_only" if gate_only else "joint",
                         raw_reward=scored_reward,
                     )
-            if barrier_metrics['barrier_active']:
+            if barrier_metrics['barrier_active'] or envelope_metrics['envelope_active']:
                 # NOD's preceding supervised step may leave gradients attached.
                 # Clear those before checking isolation of this PPO backward.
                 nod_manager.optimizer.zero_grad(set_to_none=True)
@@ -1166,6 +1170,9 @@ def mappo_cavs(parameters: Parameters):
                             loss_module.tensor_keys.advantage) != task_advantage).any()))
                         assert all(p.grad is None for p in safety_value_manager.model.parameters())
                         assert all(p.grad is None for p in nod_manager.model.parameters())
+                    if envelope_metrics['envelope_active']:
+                        assert all(p.grad is None for p in nod_manager.model.parameters())
+                        assert all(p.grad is None for p in safety_value_manager.model.parameters())
                     if safety_manager.constraint_ready:
                         assert all(p.grad is None for p in safety_manager.model.parameters()), (
                             "Actor penalty must not backpropagate into Safety Critic parameters"
@@ -1216,7 +1223,7 @@ def mappo_cavs(parameters: Parameters):
                         new_td_errors = compute_td_error(mini_batch_data, gamma=0.9)
                         mini_batch_data.set("td_error", new_td_errors)
                         replay_buffer.update_tensordict_priority(mini_batch_data)
-                        if barrier_metrics['barrier_active']:
+                        if barrier_metrics['barrier_active'] or envelope_metrics['envelope_active']:
                             mini_batch_data.set(loss_module.tensor_keys.advantage, frozen_advantage)
                 if kl_stopped:
                     break
@@ -1240,6 +1247,17 @@ def mappo_cavs(parameters: Parameters):
                         change = (after_log_prob - before_log_prob).reshape_as(unsafe)[unsafe]
                         barrier_metrics['actor_unsafe_probe_count'] = float(unsafe.sum())
                         barrier_metrics['actor_unsafe_log_prob_delta_mean'] = float(change.mean()) if change.numel() else 0.
+                        if envelope_training.enabled:
+                            penalized = action_probe.get(('agents', 'envelope_penalty')).squeeze(-1) > 0
+                            delta = (after_log_prob-before_log_prob).reshape_as(penalized)[penalized]
+                            envelope_metrics['envelope_penalized_probe_count'] = float(penalized.sum())
+                            envelope_metrics['envelope_penalized_log_prob_delta_mean'] = (
+                                float(delta.mean()) if delta.numel() else 0.)
+                            gated = action_probe.get(('agents', 'envelope_gate_mask')).squeeze(-1)
+                            gated_delta = (after_log_prob-before_log_prob).reshape_as(gated)[gated]
+                            envelope_metrics['envelope_gated_probe_count'] = float(gated.sum())
+                            envelope_metrics['envelope_gated_log_prob_delta_mean'] = (
+                                float(gated_delta.mean()) if gated_delta.numel() else 0.)
             constraint_metrics = (
                 {"candidate_only_frozen": 1.0}
                 if candidate_only
@@ -1390,6 +1408,9 @@ def mappo_cavs(parameters: Parameters):
                 safety_value_metrics.update(shadow_sampler.last_metrics)
                 safety_value_metrics["sampling_seconds"] = shadow_seconds
             safety_value_metrics.update(barrier_metrics)
+            envelope_training.actor_batches += int(ppo_updates > 0)
+            envelope_metrics['envelope_actor_batches'] = float(envelope_training.actor_batches)
+            safety_value_metrics.update(envelope_metrics)
             safety_value_metrics['actor_updates'] = float(barrier_actor_updates)
             if parameters.control_rate_limits:
                 safety_value_metrics['control_continuity_loss'] = (
@@ -1565,7 +1586,7 @@ def mappo_cavs(parameters: Parameters):
                 )
                 if finetune:
                     progress_remaining = max(0., 1. - finetune_actor_batches / max(
-                        1, parameters.n_iters - parameters.safety_barrier_warmup_batches))
+                        1, parameters.n_iters - actor_warmup_batches(parameters)))
                 initial_lr = float(param_group["initial_lr"])
                 minimum_lr = float(param_group["minimum_lr"])
                 param_group["lr"] = minimum_lr + (

@@ -483,7 +483,8 @@ class SafetyValueManager:
                         guard_fallback="fixed_alpha_missing_unreliable_or_imminent")
         if parameters.safety_training_mode == 'finetune':
             self.barrier_contract.update(safety_training_mode='finetune',
-                                         actor_warmup='frozen_until_value_fit_batches',
+                                         actor_warmup=('frozen_until_value_fit_batches'
+                                             if parameters.is_using_safety_constraint else 'none_shadow_only'),
                                          finetune_lr=parameters.safety_finetune_lr,
                                          target_kl=parameters.safety_finetune_target_kl)
         if getattr(parameters, "nod_evidence_gate_mode", "fixed") == "ppo":
@@ -525,6 +526,19 @@ class SafetyValueManager:
                 steering_rate=parameters.control_max_steering_rate)
             self.barrier_contract["control_continuity_weight"] = parameters.control_continuity_weight
         self.last_load_info = "disabled" if not self.enabled else "fresh shadow Value"
+        if parameters.is_using_action_envelope_training:
+            self.barrier_contract['action_envelope'] = dict(
+                version=1, mode='detached_sampled_action_advantage',
+                horizon=parameters.action_envelope_horizon, substep=parameters.action_envelope_substep,
+                weight=parameters.action_envelope_weight, scale_m=parameters.action_envelope_scale,
+                cap=parameters.action_envelope_cap, ramp_batches=parameters.action_envelope_ramp_batches,
+                margin_m=.005, neighbor_hypothesis='opinion_conditioned_bicycle',
+                physical_constraints=('fixed_DGPPO_unchanged' if parameters.is_using_safety_constraint
+                                      else 'disabled_shadow_value_only'))
+            if parameters.action_envelope_task_mode == 'gated':
+                self.barrier_contract['action_envelope'].update(
+                    task_mode='gated', gate='positive_task_only_on_predicted_entry_from_clear_pair',
+                    gate_ramp='same_actor_batch_ramp_as_cost', current_contact='retain_task_signal')
         if not self.enabled:
             return
         with isolated_rng({"seed": int(parameters.seed or 0) ^ 0x38564E45}):

@@ -2,10 +2,17 @@
 import torch
 
 
+def actor_warmup_batches(parameters):
+    """Shadow Value fitting does not delay or schedule the Actor's updates."""
+    return (parameters.safety_barrier_warmup_batches
+            if getattr(parameters, 'is_using_safety_constraint', True) else 0)
+
+
 def actor_warmup_frozen(parameters, manager):
     return (getattr(parameters, 'nod_training_mode', 'joint') in {'auxiliary_only', 'value_only'}
             or (parameters.safety_training_mode == 'finetune'
-                and manager.barrier_fit_batches < parameters.safety_barrier_warmup_batches))
+                and actor_warmup_batches(parameters) > 0
+                and manager.barrier_fit_batches < actor_warmup_batches(parameters)))
 
 
 @torch.no_grad()

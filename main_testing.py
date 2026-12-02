@@ -25,6 +25,7 @@ from utilities.testing_evaluation import rule_run_name, summarize_rule_run
 from utilities.sota_evaluation import select_best_checkpoint
 from utilities.testing_baseline import configure_sigmarl_visualization, restore_original_actor_distribution
 from utilities.testing_action_envelope import TestingActionEnvelopePolicy, ENVELOPE_VERSION, OPINION_ENVELOPE_VERSION
+from utilities.envelope_prediction_audit import EnvelopePredictionAudit, AUDIT_VERSION, _safe_json
 
 parser = argparse.ArgumentParser(description="Visualize NOD, task-only PPO or SigmaRL in one or more scenarios.")
 parser.add_argument("--method", choices=("nod", "ppo", "sigmarl"), default="nod")
@@ -45,6 +46,8 @@ parser.add_argument("--no-speed-print", action="store_true")
 parser.add_argument("--no-realtime", action="store_true")
 parser.add_argument("--action-envelope", action="store_true",
                     help="Testing only: correct A1 after the original policy; default rho=0.")
+parser.add_argument("--audit-envelopes", action="store_true",
+                    help="Read-only post-rollout forecast/execution comparison for all visible pairs.")
 opinion_options = parser.add_mutually_exclusive_group()
 opinion_options.add_argument("--envelope-opinion", action="store_true",
                              help="Use cached local NOD opinions for conditional neighbor hypotheses.")
@@ -54,6 +57,8 @@ parser.add_argument("--envelope-horizon", type=float, default=1.)
 parser.add_argument("--envelope-speed-count", type=int, default=21)
 parser.add_argument("--envelope-steering-count", type=int, default=41)
 args = parser.parse_args()
+if args.audit_envelopes and args.action_envelope:
+    parser.error("--audit-envelopes compares the unfiltered policy; omit --action-envelope")
 if (args.envelope_opinion or args.envelope_rho is not None) and not args.action_envelope:
     parser.error("Opinion options require --action-envelope")
 if args.envelope_rho is not None and not 0 <= args.envelope_rho <= 1:
@@ -96,7 +101,7 @@ if args.scenarios:
                     "--envelope-steering-count", str(args.envelope_steering_count)]
         if args.envelope_rho is not None:
             command += ['--envelope-rho', str(args.envelope_rho)]
-        for flag in ("no_video", "no_speed_print", "no_realtime", "stochastic_actions", "action_envelope", "envelope_opinion"):
+        for flag in ("no_video", "no_speed_print", "no_realtime", "stochastic_actions", "action_envelope", "envelope_opinion", "audit_envelopes"):
             if getattr(args, flag):
                 command.append("--" + flag.replace("_", "-"))
         print(f"[Visualization] {scenario}", flush=True)
@@ -182,6 +187,8 @@ try:
                 test_output = os.path.join(test_output, OPINION_ENVELOPE_VERSION, mode)
             else:
                 test_output = os.path.join(test_output, ENVELOPE_VERSION)
+        if args.audit_envelopes:
+            test_output = os.path.join(test_output, AUDIT_VERSION)
         displayed_roles = {i + 1: profile for i, profile in rule_vehicles.items()}
         print(f"[Rule vehicles] {len(rule_vehicles)}/{parameters.n_agents} "
               f"({len(rule_vehicles) / parameters.n_agents:.1%}): "
@@ -211,6 +218,7 @@ try:
         parameters.is_save_agent_speed = True
         parameters.agent_speed_log_path = os.path.join(test_output, "agent_speeds.csv")
         parameters.agent_speed_log_interval = 1
+        parameters.testing_envelope_audit = args.audit_envelopes
         env, policy, priority_module, parameters = mappo_cavs(parameters=parameters)
         if args.method == "sigmarl":
             restore_original_actor_distribution(policy)
@@ -225,6 +233,8 @@ try:
             rule_policy = policy
 
         os.makedirs(test_output, exist_ok=True)
+        prediction_audit = (EnvelopePredictionAudit.from_scenario(
+            env.scenario, test_output, horizon=args.envelope_horizon) if args.audit_envelopes else None)
         envelope_policy = None
         if args.action_envelope:
             envelope_policy = TestingActionEnvelopePolicy(
@@ -247,6 +257,7 @@ try:
                            rule_fraction=rule_fraction, rule_vehicles=rule_vehicles,
                            deterministic_actions=not args.stochastic_actions,
                            action_envelope=envelope_policy.settings() if envelope_policy else None,
+                           prediction_audit=_safe_json(prediction_audit.settings()) if prediction_audit else None,
                            observation_noise=parameters.is_add_noise,
                            lane_collision_margin=SCENARIOS[parameters.scenario_type].get("lane_collision_margin", 0.),
                            road_collision_mode=SCENARIOS[parameters.scenario_type].get("road_collision_mode", "reference_lane")),
@@ -433,6 +444,11 @@ try:
             print("[Evaluation summary] " + json.dumps(summary, sort_keys=True))
         if len(frame_list) > 0:
             save_video(os.path.join(test_output, "video"), frame_list, fps=1 / parameters.dt)
+        if prediction_audit is not None:
+            print("[Prediction audit] Comparing cached forecasts with recorded execution...", flush=True)
+            audit_summary = prediction_audit.run(out_td)
+            print(f"[Prediction audit] {audit_summary['vehicle_contact_events']} vehicle-pair events; "
+                  f"open {os.path.abspath(os.path.join(test_output, 'prediction_audit.html'))}")
         env.close()
 except StopIteration:
     raise FileNotFoundError("No json file found.")

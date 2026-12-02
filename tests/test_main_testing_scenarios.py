@@ -149,3 +149,62 @@ def test_invalid_visualization_requests_stop_before_simulation(monkeypatch, argu
     with pytest.raises(SystemExit) as stopped:
         runpy.run_path(str(ROOT / "main_testing.py"), run_name="__main__")
     assert stopped.value.code == 2
+
+
+def test_prediction_audit_batch_flag_and_unfiltered_requirement(monkeypatch):
+    calls = []
+    monkeypatch.setattr("subprocess.run", lambda command, **kw: calls.append(command))
+    monkeypatch.setattr("sys.argv", ["main_testing.py", "--scenarios", "intersection_2",
+                                    "--audit-envelopes", "--no-video"])
+    with pytest.raises(SystemExit) as stopped:
+        runpy.run_path(str(ROOT/"main_testing.py"), run_name="__main__")
+    assert stopped.value.code == 0
+    assert "--audit-envelopes" in calls[0] and "--no-video" in calls[0]
+    monkeypatch.setattr("sys.argv", ["main_testing.py", "--audit-envelopes", "--action-envelope"])
+    with pytest.raises(SystemExit) as stopped:
+        runpy.run_path(str(ROOT/"main_testing.py"), run_name="__main__")
+    assert stopped.value.code == 2
+
+
+def test_prediction_audit_runs_after_rollout_in_isolated_directory(tmp_path, monkeypatch):
+    import utilities.envelope_prediction_audit as audit_module
+    from utilities.helper_training import Parameters
+    import utilities.mappo_cavs as training
+    events = []
+    (tmp_path/"reward3.27_data.json").write_text(json.dumps({
+        "parameters": Parameters(model_name="reward3.27").to_dict()}))
+    (tmp_path/"reward3.27_policy.pth").write_bytes(b"fixture")
+    policy, rollout, scenario = object(), object(), object()
+    class FakeEnv:
+        def set_seed(self, seed): pass
+        def rollout(self, **kw):
+            events.append("rollout")
+            assert kw["policy"] is policy and kw["callback"] is not None
+            return rollout, []
+        def close(self): events.append("close")
+    env = FakeEnv(); env.scenario = scenario
+    def build(parameters):
+        assert parameters.testing_envelope_audit
+        assert not parameters.is_save_simulation_video
+        return env, policy, None, parameters
+    class FakeAudit:
+        @classmethod
+        def from_scenario(cls, received, output, **kw):
+            assert received is scenario and output.endswith("/prediction_audit_v1")
+            events.append("audit_init")
+            return cls()
+        def settings(self): return {"action_changes": False}
+        def run(self, td):
+            assert td is rollout
+            events.append("audit")
+            return {"vehicle_contact_events": 0}
+    monkeypatch.setattr(training, "mappo_cavs", build)
+    monkeypatch.setattr(audit_module, "EnvelopePredictionAudit", FakeAudit)
+    monkeypatch.setattr("sys.argv", ["main_testing.py", "--model-path", str(tmp_path),
+                                    "--audit-envelopes", "--no-video"])
+    runpy.run_path(str(ROOT/"main_testing.py"), run_name="__main__")
+    assert events == ["audit_init", "rollout", "audit", "close"]
+    output = tmp_path/"visualization/intersection_2/envseed101_reward3.27/prediction_audit_v1"
+    setup = json.loads((output/"test_setup.json").read_text())
+    assert setup["prediction_audit"]["action_changes"] is False
+    assert setup["action_envelope"] is None

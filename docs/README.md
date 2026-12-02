@@ -5,6 +5,17 @@ method, reusable repository details, or an earlier experiment.
 
 ## Current method
 
+- [ACTION_ENVELOPE_SHADOW_CONTROL.md](current/ACTION_ENVELOPE_SHADOW_CONTROL.md):
+  simplified control experiment using CBF task rewards and sampled-action geometry;
+  Safety Value continues fitting as a shadow learner without gating or penalizing PPO.
+  Includes additive costs (`02`) and geometric gating of positive task advantages (`03`).
+  Also documents the read-only prediction/execution audit, contact-aligned trajectory viewer,
+  and offline replay without another simulation (`main_testing.py --audit-envelopes`).
+
+- [ACTION_ENVELOPE_STEP5.md](current/ACTION_ENVELOPE_STEP5.md): sampled-action
+  swept-clearance violations as frozen PPO Actor guidance; frozen NOD, unchanged
+  physical Safety Value targets and an isolated control-training configuration.
+
 - [ACTION_ENVELOPE_STEP4.md](current/ACTION_ENVELOPE_STEP4.md): opinion-conditioned
   executable neighbor hypotheses, fixed-state comparison and optional A1 visualization.
 

@@ -47,19 +47,31 @@ if parameters.reward_profile == "cbf_vehicle":
           f"buffer={parameters.vehicle_clearance_buffer}m; worst pair, observed motion")
 print(f"[INFO] PPO profile: {parameters.ppo_training_profile}; epochs={parameters.num_epochs}; "
       f"lr={parameters.lr}; GAE lambda={parameters.lmbda}; clip={parameters.clip_epsilon}")
-print(f"[INFO] Safety training: {parameters.safety_training_mode}; "
-      f"task mode={parameters.dgppo_task_mode}; warmup fits={parameters.safety_barrier_warmup_batches}; "
-      f"KL limit={parameters.safety_finetune_target_kl}")
+if parameters.is_using_safety_value_shadow and not parameters.is_using_safety_constraint:
+    print(f"[INFO] Safety Value: shadow only; independent fitting; no Actor gate, penalty or Value warmup; "
+          f"control training={parameters.safety_training_mode}; KL limit={parameters.safety_finetune_target_kl}")
+else:
+    print(f"[INFO] Safety training: {parameters.safety_training_mode}; "
+          f"task mode={parameters.dgppo_task_mode}; warmup fits={parameters.safety_barrier_warmup_batches}; "
+          f"KL limit={parameters.safety_finetune_target_kl}")
 if parameters.safety_control_mode == "dgppo":
-    print(f"[INFO] DGPPO alpha: base={parameters.dgppo_alpha}; "
-          f"road safe/recovery={parameters.dgppo_road_alpha_safe}/"
-          f"{parameters.dgppo_road_alpha_recovery}; opinion gain={parameters.dgppo_alpha_gain}; "
-          f"deadzone={parameters.dgppo_opinion_deadzone}")
+    if parameters.is_using_safety_constraint:
+        print(f"[INFO] DGPPO alpha: base={parameters.dgppo_alpha}; "
+              f"road safe/recovery={parameters.dgppo_road_alpha_safe}/"
+              f"{parameters.dgppo_road_alpha_recovery}; opinion gain={parameters.dgppo_alpha_gain}; "
+              f"deadzone={parameters.dgppo_opinion_deadzone}")
     if parameters.safety_value_observed_floor_seconds or parameters.safety_value_loss_mode == "grouped_mse":
         print(f"[INFO] Safety Value loss: {parameters.safety_value_loss_mode}; "
               f"observed floor={parameters.safety_value_observed_floor_seconds}s; "
               f"positive group fraction={parameters.safety_value_positive_loss_fraction}")
 print(f"[INFO] Actor opinion input: {parameters.nod_actor_opinion_mode}")
+if parameters.is_using_action_envelope_training:
+    print(f"[INFO] Action envelope: sampled-action PPO penalty; horizon={parameters.action_envelope_horizon}s; "
+          f"weight={parameters.action_envelope_weight}; cap={parameters.action_envelope_cap}; "
+          f"ramp={parameters.action_envelope_ramp_batches} Actor batches; frozen NOD; no action projection")
+    if parameters.action_envelope_task_mode == 'gated':
+        print('[INFO] Geometric task gate: remove positive task advantage on predicted entry from clear pairs; '
+              'same Actor-batch ramp; retain task signal for existing contacts; shadow-only Value')
 print(f"[INFO] Vehicle risk: {parameters.vehicle_risk_geometry}; "
       f"clearance buffer={parameters.vehicle_clearance_buffer}m; "
       f"rate limits={parameters.control_rate_limits}; "
@@ -70,7 +82,7 @@ if parameters.is_using_nod_opinion:
         print('[INFO] Auxiliary-only: Actor, task Critic and message weights fixed; train NOD and Safety Value')
     if parameters.nod_training_mode == 'value_only':
         print('[INFO] Value-only: Actor, task Critic, messages and NOD fixed; refit Safety Value')
-    if parameters.safety_control_mode == 'dgppo':
+    if parameters.safety_control_mode == 'dgppo' and parameters.is_using_safety_constraint:
         print(f"[INFO] Safety penalty: scale={parameters.dgppo_penalty_scale}; "
               f"cap={parameters.dgppo_penalty_cap}; ramp batches={parameters.dgppo_ramp_batches}; "
               f"opinion variance limit={parameters.dgppo_opinion_max_variance}; "

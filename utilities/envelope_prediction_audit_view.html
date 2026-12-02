@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>动作几何预测与实际执行</title>
+<style>
+body{font:16px/1.6 system-ui,sans-serif;margin:24px auto;max-width:1180px;padding:0 18px;color:#243244;background:#f5f7fb}
+h1{font-size:26px}section{background:white;border:1px solid #dce2ed;border-radius:12px;padding:18px;margin:18px 0}
+table{width:100%;border-collapse:collapse;font-size:14px}td,th{text-align:right;border-bottom:1px solid #e4e8ef;padding:8px}th:first-child,td:first-child{text-align:left}
+select{max-width:100%;padding:8px;margin:6px}svg{width:100%;height:auto;background:#fafbfd;border:1px solid #e4e8ef;border-radius:8px}
+.legend span{display:inline-block;margin:4px 16px 4px 0;font-weight:600}.note{font-size:14px;color:#53657c}input{width:75%}a{color:#1767a6}#detail{white-space:pre-line}
+</style>
+<h1>动作几何预测与实际执行</h1>
+<p>固定当前动作的本车预测，与真实策略每步重新决策后的轨迹对照；邻车同时展示观测运动外推与意见条件预测。</p>
+<section><div id="summary"></div><p class="note">误差单位 m，为完整窗口终点的位置误差。窗口有重叠，预测按有向车辆对计数；实际接触按无向车辆对事件计数。实际最小间隙仅在环境时间步采样，不能用作连续时间安全证明。</p>
+<a href="prediction_pairs.csv">车辆对明细 CSV</a> · <a href="prediction_summary.json">统计 JSON</a> · <a href="prediction_events.json">事件与轨迹 JSON</a></section>
+<section><label>实际接触事件 <select id="event"></select></label><br>
+<label>接触前的预测 <select id="forecast"></select></label><p id="detail"></p>
+<div class="legend"><span style="color:#c37408">橙：本车固定动作预测</span><span style="color:#1264bc">蓝：本车实际执行</span><span style="color:#697383">灰虚线：邻车观测外推</span><span style="color:#8e45ba">紫：邻车意见条件预测</span><span style="color:#07866b">绿：邻车实际执行</span></div>
+<svg id="plot" viewBox="0 0 960 600" role="img" aria-label="预测轨迹与实际轨迹对照"></svg>
+<label>沿轨迹查看 <input id="tick" type="range" min="0" max="0" value="0"><output id="time"></output></label>
+<p class="note">“预测违规但实际未接触”可能来自后续重新规划，不能直接称为误判。意见条件轨迹是一项让行假设，实际邻车没有执行该假设时，原预测不构成安全保证。图中矩形为车身；间隙判据仍使用训练中的多圆覆盖与缓冲。</p></section>
+<script id="audit-data" type="application/json">__AUDIT_JSON__</script>
+<script>
+const report=JSON.parse(document.getElementById('audit-data').textContent),s=report.summary;
+const el=id=>document.getElementById(id),fmt=x=>x==null?'—':Number(x).toFixed(4);
+el('summary').innerHTML=`<b>${s.environments} 个环境，${s.frames} 个决策步，${s.agents} 辆车；车车接触事件 ${s.vehicle_contact_events}，道路接触事件 ${s.road_contact_events}。</b><table><thead><tr><th>时域 / s</th><th>完整 / 截断</th><th>本车误差</th><th>邻车观测外推误差</th><th>邻车条件预测误差</th><th>预测通过后实际接触窗口数*</th></tr></thead><tbody>${Object.entries(s.windows).map(([h,v])=>`<tr><td>${h}</td><td>${v.complete} / ${v.censored}</td><td>${fmt(v.ego_endpoint_error_m_mean)}</td><td>${fmt(v.neighbor_observed_endpoint_error_m_mean)}</td><td>${fmt(v.neighbor_conditional_endpoint_error_m_mean)}</td><td>${v.contacts_after_predicted_clear_in_valid_prefix}</td></tr>`).join('')}</tbody></table><small>*包括截断窗口中已观测到的有效前缀；同一事件可能对应多个重叠窗口。</small>`;
+const events=report.events;
+for(const e of events){let opt=new Option(`事件 ${e.id} · 环境 ${e.env} · ${e.time_s.toFixed(2)} s · A${e.pair[0]} ↔ A${e.pair[1]}`,e.id);el('event').add(opt)}
+const names={0:'无可用合作意见或 rho=0',1:'无需额外修正',2:'初始缓冲区已接触',3:'条件让行不可达，退回观测外推',4:'采用条件让行假设'};
+let current=null;
+function forecasts(){const e=events[el('event').selectedIndex];el('forecast').replaceChildren();if(!e){el('detail').textContent='本段轨迹没有车车接触事件。仍可查看上方统计和 CSV 中的完整预测窗口。';draw();return}
+e.forecasts.forEach((f,i)=>el('forecast').add(new Option(`A${f.ego} → A${f.neighbor} · 提前 ${f.horizon_s.toFixed(2)} s · ${f.status}`,i)));choose()}
+function choose(){const e=events[el('event').selectedIndex];current=e?.forecasts[el('forecast').selectedIndex]??null;const f=current;
+if(!f?.paths){el('detail').textContent=`该预测不可比较：${f?.status??'无记录'}。可能在记录开始前，或当时该邻车不在可见集合中。`;el('tick').max=0;draw();return}
+el('detail').textContent=`决策时刻 ${f.decision_time_s.toFixed(2)} s；时域 ${f.horizon_s.toFixed(2)} s；${f.complete?'完整窗口':'轨迹中断，保留有效前缀'}\nz=${fmt(f.z)}，rho=${fmt(f.rho)}；${names[f.hypothesis_reason]??f.hypothesis_reason}\n条件预测间隙下界 ${fmt(f.predicted_conditional_lower_m)} m；观测外推下界 ${fmt(f.predicted_observed_lower_m)} m；实际采样最小间隙 ${fmt(f.actual_sampled_min_clearance_m)} m\n本车终点误差 ${fmt(f.ego_endpoint_error_m)} m；邻车观测外推 / 条件预测终点误差 ${fmt(f.neighbor_observed_endpoint_error_m)} / ${fmt(f.neighbor_conditional_endpoint_error_m)} m`;
+el('tick').max=f.paths.ego_actual.length-1;el('tick').value=0;draw()}
+const colors={ego_held:'#c37408',neighbor_observed:'#697383',neighbor_conditional:'#8e45ba',ego_actual:'#1264bc',neighbor_actual:'#07866b'};
+function draw(){const svg=el('plot');svg.replaceChildren();if(!current?.paths)return;const paths=current.paths,points=Object.values(paths).flat(),g=s.settings.geometry;
+let xs=points.map(p=>p[0]),ys=points.map(p=>p[1]),cx=(Math.min(...xs)+Math.max(...xs))/2,cy=(Math.min(...ys)+Math.max(...ys))/2;
+const span=Math.max(Math.max(...xs)-Math.min(...xs), (Math.max(...ys)-Math.min(...ys))*1.6, g.length*4)+g.length*2,scale=860/span;
+const xy=p=>[480+(p[0]-cx)*scale,300-(p[1]-cy)*scale];
+const add=(tag,attrs)=>{const a=document.createElementNS('http://www.w3.org/2000/svg',tag);Object.entries(attrs).forEach(([k,v])=>a.setAttribute(k,v));svg.append(a);return a};
+const index=Number(el('tick').value);el('time').textContent=`+${(index*s.settings.model.dt).toFixed(2)} s`;
+for(const [name,path] of Object.entries(paths)){const color=colors[name];add('polyline',{points:path.map(p=>xy(p).join(',')).join(' '),fill:'none',stroke:color,'stroke-width':name.endsWith('actual')?4:2.5,'stroke-dasharray':name==='neighbor_observed'?'8 6':''});
+const p=path[Math.min(index,path.length-1)],[x,y]=xy(p);add('rect',{x:x-g.length*scale/2,y:y-g.width*scale/2,width:g.length*scale,height:g.width*scale,fill:color,'fill-opacity':.10,stroke:color,'stroke-width':2,transform:`rotate(${-p[2]*180/Math.PI} ${x} ${y})`});
+add('circle',{cx:x,cy:y,r:3,fill:color})}
+for(const [name,id] of [['ego_actual',current.ego],['neighbor_actual',current.neighbor]]){const [x,y]=xy(paths[name][Math.min(index,paths[name].length-1)]);add('text',{x:x+8,y:y-12,fill:colors[name],'font-size':18}).textContent=`A${id}`}
+}
+el('event').onchange=forecasts;el('forecast').onchange=choose;el('tick').oninput=draw;forecasts();
+</script></html>
