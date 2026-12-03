@@ -8,12 +8,66 @@ Its output is `checkpoints/ppo_cbf_legacy_4cars/seed5080868027432654403/`.
 
 The current continuation uses `01_auxiliary.json` for 30 iterations of NOD and
 causal opinion-conditioned Safety Value learning with Actor/Critic/messages frozen.
-Then `02_control.json` inherits the complete auxiliary final bundle for 70 iterations:
-10 Value-only warmup iterations and 60 control iterations with ramped safety PPO.
+`02_control.json` completed 20 Value-only warmup iterations (640 optimizer updates,
+81,920 deterministic frames), with Actor/Critic/messages/NOD frozen. Its final
+bundle is in `02_value_warmup_critical/`.
+Now run `03_control.json` for 60 control iterations, initialized from that final
+bundle. NOD stays frozen; Actor, task Critic, messages and Value update. No repeated
+warmup; safety weight/gating/opinion span ramp over the first 10 control iterations.
+Value retains its sampling RNG and critical-start buffers. Optimizers and phase
+counters restart; outputs use `03_control_critical/`.
+Value uses 24 ordinary / 8 critical-start environments, including successful
+avoidance, with a 2 s positive risk floor. PPO collection remains ordinary.
 Outputs use `checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403/`.
 `01_joint.json` is an unused from-scratch alternative, not a prerequisite.
 The fixed benchmark selection is unchanged. Commands are in
 [the training guide](docs/current/POLICY_ROLLOUT_SAFETY_FROM_SCRATCH.md).
+
+## Value fitting correction
+
+`policy_rollout_safety/04_value_refit.json` initializes from the completed
+`03_control_critical/final` bundle. It freezes Actor/Critic/messages/NOD and fits
+only Value for 20 iterations. Opt-in `stratified_mse` reserves ordinary/critical
+source weights inside each head and target-sign group, instead of letting mined
+positive examples dominate ordinary positive risk. Labels and architecture are
+unchanged. Outputs go to `04_value_refit/`; old control models remain intact.
+Post-fit diagnostics use the training batch and are not held-out results.
+
+`policy_rollout_safety/05_compact_value.json` keeps the same frozen behavior,
+labels and stratified loss, but freshly fits a compact Value (13 node / 16 pair
+features, width 64) for 20 iterations. It uses own route/body geometry, observable
+relative motion and history estimates, current deterministic Actor intentions,
+and scalar opinion/uncertainty instead of the full GRU/Actor observation vectors.
+Only Value is reinitialized; output is `05_compact_value/`. The existing Value
+comparison script now supports separate input encodings on identical trajectories.
+Commands and feature definitions are in the
+[training guide](docs/current/POLICY_ROLLOUT_SAFETY_FROM_SCRATCH.md).
+
+`policy_rollout_safety/07_attention_gru_value.json` is the completed 20-iteration Value-only candidate:
+compact inputs, learned masked neighbor attention, and an independent 64-unit
+Value GRU. It fits full 128-step sequences with episode/ego-generation resets
+and bootstraps successors from the current carry. Actor/Critic/NOD remain fixed;
+only Value is freshly trained for 20 iterations from the same behavior/sampling
+source as 05. Output: `07_attention_gru_value/`.
+The completed long run is `policy_rollout_safety/09_attention_gru_value_100.json`:
+fresh Value training for 100 iterations, with the same architecture, loss,
+seed and frozen `03_control_critical/final` behavior as 07. Only iteration count
+and output directory differ from 07; output is `09_attention_gru_value_100/`.
+It does not resume the 20-iteration Value checkpoint or require the optional 08 continuation.
+`06_attention_value.json` retains attention without GRU as an optional ablation;
+training it is not a prerequisite for 07. The existing comparison script loads
+each Value's own architecture and supports recurrent successor evaluation.
+
+The current Value-only run is `policy_rollout_safety/10_independent_geometry_value_100.json`:
+100 fresh Value iterations from the same frozen 03 behavior and seed. It trains
+pair geometry + road outputs, uses a dimensionless 0.5 sign gap, own-constraint
+max-lambda backups, and the same transformed 2-second positive observation floor.
+The contact regression head is removed (an invalid zero layout slot is retained).
+Loss signs receive equal weight; every full-sequence batch contains 3 ordinary
+and 1 critical trajectory without replacement. Actual contact coverage remains
+logged, and Actor safety updates are disabled. Output: `10_independent_geometry_value_100/`.
+Old profiles and their checkpoint contracts remain unchanged. See the training
+guide above for the command and live curve viewer.
 
 ## Current evaluation selection
 

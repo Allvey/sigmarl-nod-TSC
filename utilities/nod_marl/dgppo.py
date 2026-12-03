@@ -88,12 +88,14 @@ def constraint_alpha(value, *, alpha, road_safe_alpha, road_recovery_alpha):
 
 
 @torch.no_grad()
-def dgppo_targets(current, following, next_value, done, gamma, gae_lambda):
+def dgppo_targets(current, following, next_value, done, gamma, gae_lambda, *, independent=False):
     """Exact lambda mixture of nonlinear n-step max backups (not max of a mixture).
 
     On a continuous trajectory this matches compute_dec_ocp_gae's default
     discount_to_max=True. Missing identities end the available horizon, using
     the preceding transition's own bootstrap. True terminals use observed g.
+    independent=True replaces the shared discount anchor with each own g;
+    this is an adaptation, not the default official mixed-constraint target.
     Shapes: [environment, time, agent, constraint].
     """
     g, gn = current['g'], following['g']
@@ -107,6 +109,9 @@ def dgppo_targets(current, following, next_value, done, gamma, gae_lambda):
     physical_valid = current['valid'] & torch.isfinite(g)
     worst = g.masked_fill(~physical_valid, -torch.inf).amax(-1, keepdim=True)
     worst = torch.where(physical_valid.any(-1, keepdim=True), worst, 0.)
+    # Opt-in pair-specific variant: no unrelated constraint enters this target.
+    if independent:
+        worst = g
     bootstrap = torch.where(terminal, gn, next_value)
     backup = torch.maximum(g, (1 - gamma) * worst + gamma * bootstrap)
     target = torch.zeros_like(g)
@@ -274,8 +279,11 @@ def prepare_dgppo_advantage(manager, td, advantage_key):
         else:
             metrics.update(
                 opinion_applied_count=float((opinion_info['applied'] & pair).sum()),
+                opinion_applied_rate=mean(opinion_info['applied'][available]),
                 opinion_variance_blocked_count=float((available & ~opinion_info['reliable']).sum()),
-                opinion_imminent_blocked_count=float((available & opinion_info['imminent']).sum()))
+                opinion_variance_blocked_rate=mean(~opinion_info['reliable'][available]),
+                opinion_imminent_blocked_count=float((available & opinion_info['imminent']).sum()),
+                opinion_imminent_blocked_rate=mean(opinion_info['imminent'][available]))
     metrics.update(barrier_active=float(bool((adjusted != raw_task).any())),
                    barrier_eligible_count=float(info['eligible'].sum()),
                    barrier_fallback_count=float((~info['eligible']).sum()),

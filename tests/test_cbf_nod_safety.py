@@ -138,6 +138,20 @@ def test_observed_window_keeps_terminal_successor_and_censors_trajectory_breaks(
     assert steps.flatten().tolist()[:2] == [2, 1]
 
 
+def test_two_second_floor_catches_later_risk_without_crossing_resets():
+    current, following = states([[[[-1.]]] * 50], [[[[-1.]]] * 50])
+    following['g'][:, 30] = .6  # 1.55 seconds ahead of t=0 at dt=.05.
+    done = torch.zeros(1, 50, dtype=torch.bool)
+    short, _ = observed_risk_window(current, following, current['valid'], done, .99, 10)
+    long, steps = observed_risk_window(current, following, current['valid'], done, .99, 40)
+    assert short[0, 0].item() == 0.
+    assert long[0, 0].item() == pytest.approx(.6 * .99 ** 31)
+    assert steps[0, 0].item() == 40
+    current['other_gen'][:, 20:] = following['other_gen'][:, 20:] = 1
+    censored, steps = observed_risk_window(current, following, current['valid'], done, .99, 40)
+    assert censored[0, 0].item() == 0. and steps[0, 0].item() == 20
+
+
 def test_grouped_mse_uses_equal_head_means_and_single_group_fallback():
     y = torch.tensor([[2., -1., -2., -3.], [-2., -1., -2., -3.]], requires_grad=True)
     pred = torch.zeros_like(y, requires_grad=True)
@@ -147,6 +161,31 @@ def test_grouped_mse_uses_equal_head_means_and_single_group_fallback():
     assert loss.item() == pytest.approx(.5 * (.25 * 4 + .75 * 2 + 4) / 2)
     loss.backward()
     assert y.grad is None and (pred.grad[:, -1] == 0).all()
+
+
+def test_stratified_value_loss_prevents_critical_duplication_dominating_normal_risk():
+    def loss_and_gradient(repeats, stratified):
+        ordinary = torch.tensor(0., requires_grad=True)
+        critical = torch.tensor(0., requires_grad=True)
+        pred = torch.cat([ordinary.expand(1), critical.expand(repeats)]).view(-1, 1, 1).expand(-1, 1, 3)
+        y = torch.tensor([2.]+[1.]*repeats).view(-1, 1, 1).expand_as(pred)
+        normal = torch.tensor([True]+[False]*repeats)
+        loss = grouped_value_mse(pred, y, torch.ones_like(y, dtype=torch.bool), .25,
+                                 normal=normal if stratified else None)
+        loss.backward()
+        return loss.item(), ordinary.grad.item()
+    assert loss_and_gradient(2, True) == pytest.approx(loss_and_gradient(20, True))
+    assert loss_and_gradient(2, False) != pytest.approx(loss_and_gradient(20, False))
+
+
+def test_stratified_loss_single_source_fallback_retains_real_targets():
+    pred = torch.zeros(2, 1, 3, requires_grad=True)
+    y = torch.tensor([1., -2.]).view(2, 1, 1).expand_as(pred)
+    valid = torch.ones_like(y, dtype=torch.bool)
+    original = grouped_value_mse(pred, y, valid, .25)
+    for source in (True, False):
+        loss = grouped_value_mse(pred, y, valid, .25, normal=torch.full((2,), source))
+        torch.testing.assert_close(loss, original)
 
 
 def test_value_comparison_excludes_incomplete_negative_windows():
@@ -159,7 +198,8 @@ def test_value_comparison_excludes_incomplete_negative_windows():
     before = SimpleNamespace(parameters=config('01b_value_refit'),
                              state=lambda td: following if "successor" in td.keys() else current,
                              model=lambda s: torch.full_like(s["g"], -1.))
-    after = SimpleNamespace(model=lambda s: torch.ones_like(s["g"]), observed_floor_steps=2)
+    after = SimpleNamespace(model=lambda s: torch.ones_like(s["g"]), observed_floor_steps=2,
+                            state=before.state)
     counts = summarize([compare_rollout(before, after, rollout)])
     assert counts["pair"]["warning"]["count"] == 2
     assert counts["pair"]["warning"]["after_value_positive_rate"] == 1.

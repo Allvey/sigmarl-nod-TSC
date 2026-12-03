@@ -1,5 +1,53 @@
 # CBF 基础训练与 NOD / 策略轨迹 Safety Value 接续训练
 
+## 当前执行：独立几何标签的 Safety Value，100 轮
+
+```bash
+WANDB_MODE=offline python main_training.py --method nod --config configs/current/policy_rollout_safety/10_independent_geometry_value_100.json
+```
+
+输出目录：
+
+```text
+checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403/10_independent_geometry_value_100/
+```
+
+从 `03_control_critical/final` 读取并冻结 Actor、任务 Critic、NOD，沿用其采样随机状态和起点缓存，
+以种子 `5080868027432654403` 重新初始化 Value，训练 100 轮。
+不加载 09 的 Value。注意力、GRU、13/16 维输入与采样规模沿用 09；道路几何与奖励不变。
+
+本次修改仅由 `safety_value_label_mode=independent_geometry` 启用，旧配置保持原逻辑：
+
+1. 只学习按邻居身份排列的成对几何风险和一个道路风险。删除实际碰撞回归头；
+   为兼容公共张量布局，最后保留一个恒零、始终无效的槽位，不参与标签传播、损失、门控。
+   `collision_samples=0` 表示没有这个任务，不表示没有碰撞或漏报。
+2. 物理约束 g 仍来自既有净间距，零点不变。标签变换为
+   `h=clip(g+0.5,-1,1)`（g>0），否则 `h=clip(g-0.5,-1,1)`。
+   0.5 是无量纲监督间隔，不是距离缓冲。该变换在零点跳变，不能据此宣称控制平顺或安全保证。
+3. 每个约束独立多步回传：`B=max(h,(1-gamma)*h+gamma*tail)`，
+   保留 gamma=0.99、lambda=0.95，移除跨约束最大即时量对本目标的直接混合。
+   这是 DGPPO 的成对适配，不是官方默认混合约束目标。
+4. 保留未来 2 秒已观测危险下界，使用同一 h 尺度；仅在下界为正时提高目标，
+   不把未观测完整的未来当作安全。身份变化、可见性和终止掩码仍然生效。
+5. 正目标/非正目标组损失权重改为 0.5/0.5。每批为 3 条普通、1 条困难完整轨迹，
+   不重复、不丢弃轨迹，批内缺失的正负类别仍按真实样本处理。
+
+物理碰撞继续记录为诊断：`physical_contact_count` 统计后继状态（包含终止前）发生实际接触的样本；
+`physical_contact_geometry_uncovered_count` 统计未被任一非自身成对几何量或道路量判为危险的接触；
+`physical_contact_unobservable_count` 则记录几何上覆盖、但相应邻车当前不可见的接触。
+若覆盖存在缺口，先检查几何标签，不直接进入控制微调。本阶段主动禁止 Actor 安全更新。
+
+另开终端看实时曲线：
+
+```bash
+python -m scripts.monitor_safety_value checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403/10_independent_geometry_value_100/
+```
+
+新模式自动显示成对风险与道路风险的召回、以及安全窗口正预测比例。
+MAE 使用新的标签尺度，不能与 09 的 MAE 数值直接比较；相同物理事件上的预警指标更适合对照。
+现有 `scripts.evaluate_cbf_safety_value_refit` 也支持新旧标签尺度的比较：
+对齐物理 g 和身份，分别计算各自 Value 残差，仅比较双方共同有效的风险输出。
+
 ## 已完成的基础训练：纯 Actor–Critic
 
 基础训练不包含 NOD 和 Safety Value。本次已完成 250 轮，最佳采集奖励约为 3.00；
@@ -36,21 +84,212 @@ checkpoints/ppo_cbf_legacy_4cars/seed5080868027432654403/
 python main_testing.py --method ppo --model-path checkpoints/ppo_cbf_legacy_4cars/seed5080868027432654403/ --scenario intersection_3 --env-seed 101 --no-speed-print
 ```
 
-## 当前执行：辅助学习 30 轮，再控制微调 70 轮
+## 上一版：邻居注意力与 Value 自身的 GRU
+
+本次在 05 的紧凑输入基础上加入两项结构改进，输入、物理风险标签、损失函数和固定行为策略保持原设置：
+
+1. **邻居注意力**：本车编码与每条可见车辆对编码拼接，经 `128 → 32 → 1` 的 Tanh 打分网络，
+   对可见邻居执行 softmax 后加权汇总。输出层从零初始化，因此初始权重等同平均池化。
+   自身、不可见邻居的权重为零；没有邻居时汇总为零。
+   各车辆对的直接编码仍送入对应风险头。这是 Value 的汇总权重，不是 NOD 的 A 或 β。
+2. **Value 自身的 GRU**：本车编码 64 维与邻居汇总 64 维输入 `GRUCell(128,64)`。
+   每个本车维护一个隐藏状态，输出头同时读取本车编码、GRU 输出，以及对应车辆对的直接编码。
+   Actor 没有增加 GRU，也不需要改变 Actor 输入或 NOD 动力学。
+
+完整结构：
+
+```text
+本车 13 维 → 编码 64 ───────────────┐
+                                   ├→ GRU(128→64) → 本车级历史表示
+车辆对 16 维 → 编码 64 → 注意力汇总 ┘                 ↓
+             └──────────────────────→ 成对风险头、本地风险头
+```
+
+GRU 使用完整的 128 步连续轨迹进行反向传播，不把历史帧随机打散。
+每轮仍为 32 个环境 × 128 步、4 个训练 epoch；每个 minibatch 为 4 条轨迹（约 512 帧）。
+每条采样轨迹从环境 reset 开始，初始记忆为零；回合结束和本车 generation 改变后清零。
+该 GRU 是本车级环境记忆，不是按邻居身份维护的 GRU；邻车身份、可见性和标签连续性仍由原掩码处理。
+序列内不存在未来输入，后继值使用“处理当前状态后的隐藏状态 + 后继观测”计算，
+而不是把后继状态单独从零记忆开始预测。该阶段只训练 Value，不把新 Value 用于 Actor 安全更新。
+
+配置及用途：
+
+| 配置 | 邻居汇总 | Value 记忆 | 输出子目录 |
+|---|---|---|---|
+| `05_compact_value.json` | 平均 | 无 | `05_compact_value/` |
+| `06_attention_value.json` | 注意力 | 无 | `06_attention_value/` |
+| `07_attention_gru_value.json` | 注意力 | GRU 64 | `07_attention_gru_value/` |
+| `09_attention_gru_value_100.json` | 注意力 | GRU 64 | `09_attention_gru_value_100/` |
+
+**09 为已完成的旧标签 100 轮对照；当前执行顶部的 10 配置。**
+07 保留为已完成的 20 轮实验；06 保留为可选结构消融。
+05、06、07 都固定读取 `03_control_critical/final` 的 Actor/Critic/NOD，
+从同一采样随机状态及起点缓存开始，各自重新初始化 Value 后训练 20 轮。
+09 与 07 仅有训练轮数和输出目录两项差异：仍从 `03_control_critical/final` 读取冻结的
+Actor/Critic/NOD 及采样状态、起点缓存，Safety Value 在线网络、目标网络和优化器从头初始化，
+不继承 07 已训练的 Value。随机种子仍为 `5080868027432654403`。
+因此“从头”指本次 Value 实验，不是重新训练基础策略或 NOD。
+06 与 05 的共同编码器/输出头采用相同初始权重，仅增加注意力参数；07 再增加 GRU。
+各版本的网络契约不同，不能把旧 Value 权重直接加载到新结构。
+
+```bash
+python main_training.py --method nod --config configs/current/policy_rollout_safety/09_attention_gru_value_100.json
+```
+
+输出到：
+
+```text
+checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403/09_attention_gru_value_100/
+```
+
+训练后，继续查看 `final_data.json` 的普通起点车车预警召回、正目标误差与安全窗口正预测比例。
+`recurrent_sequence_training=1` 表示启用了整段序列训练。不要将固定策略的采集奖励作为 Value 改善的指标。
+
+实时曲线不必依赖 W&B：新启动的训练会在输出目录逐轮写入 `training_metrics.jsonl`。
+另开一个终端运行以下命令，窗口每 5 秒刷新一次（指标在每轮结束时更新）：
+
+```bash
+python -m scripts.monitor_safety_value checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403/09_attention_gru_value_100/
+```
+
+W&B 网络不可用时，在训练命令前加 `WANDB_MODE=offline`，本地监控仍然工作。
+W&B 初始化失败后本次训练不再重试；本地指标在调用 W&B 前写入。
+已运行的旧进程不会自动加载此修改，不能用监控脚本读取它尚未生成的 JSONL 文件。
+`--once` 可将已有本地指标保存为输出目录中的 `training_curves_live.png`。
+
+如需独立预测对照，现有脚本已支持不同结构及 GRU 的后继隐藏状态：
+
+```bash
+python -m scripts.evaluate_cbf_safety_value_refit \
+  --config configs/current/policy_rollout_safety/09_attention_gru_value_100.json \
+  --before checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403/05_compact_value/final_safety_value.pth \
+  --seeds 101 202 303 \
+  --output checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403/09_attention_gru_value_100/prediction_comparison.json
+```
+
+该对照比较两项改进的整体效果；若要单独归因 GRU 的作用，再使用可选的 06。
+安全窗口正预测比例只是有限时域参考，不能等同于更长未来风险的严格误报率。
+
+## 上一版：紧凑物理输入的 Value 单独训练
+
+使用 `configs/current/policy_rollout_safety/05_compact_value.json`，仍从
+`03_control_critical/final` 读取 Actor、任务 Critic、消息编码器和 NOD 并全部固定。
+只重新初始化、训练 Safety Value 20 轮，不重复基础策略训练，不进行控制微调。
+奖励、三个风险头、DGPPO 轨迹标签、2 秒已观测正风险下界、stratified_mse、
+75% 普通 / 25% 关键起点、网络宽度 64 均沿用 04。继续读取与 04 相同的采样随机状态和起点缓存。
+
+本次改动只重构 Value 输入，不再把原始 Actor 观测、64 维 NOD GRU 隐状态或 Actor 消息整段拼入。
+
+| 输入 | 内容 | 维度 |
+|---|---|---:|
+| 本车运动 | 车体坐标速度 2、实际角速度、0.5 秒历史纵向加速度估计 | 4 |
+| 本车道路几何 | 横向偏差、航向误差 sin/cos、三参考点预瞄曲率、左右车身有符号净距 | 6 |
+| 本车策略意图与接触 | 当前固定 Actor 的确定性速度/转角意图 2、实际接触标志 | 3 |
+| 车辆对相对运动 | 本车坐标系相对位置/速度 4、相对航向 sin/cos、邻车角速度/纵向加速度估计 | 8 |
+| 车辆对几何 | 当前覆盖圆净距、接近速度、2 秒匀速/固定航向下最小覆盖圆净距及对应时间 | 4 |
+| 车辆对状态与意见 | 实际成对接触、运动历史有效标志、z、归一化意见方差 | 4 |
+
+因此每车节点为 **13 维**，每条车辆对边为 **16 维**。位置按感知距离归一化，
+速度按最大速度归一化，车道偏差/车身净距按车长归一化，角速度按“车长/最大速度”归一化，
+加速度按“0.5 秒/最大速度”归一化，曲率乘车长，预估相遇时间除以 2 秒。
+连续量截断到 [-5,5]。方差使用 `variance/(1+variance)`；无有效意见时 z=0、不确定性=1。
+方差只是意见特征，不作为可校准风险下界。
+
+邻车运动只从连续可见、身份一致的历史估计，不读取邻车私有参考路径或计划动作。
+重生、环境时钟复位、离开感知范围均切断历史；重复查询同一状态不推进历史。
+使用世界航向增量（等价于补偿本车转动后的局部观测），避免把本车转弯误算为邻车转动。
+有效历史不足时运动估计置零，由有效标志区分“未知”与“确实静止”。
+短时几何外推只作为输入特征，风险监督仍来自实际策略轨迹。
+
+策略意图取同一物理状态下 TanhNormal 的确定性输出，先于任何 PPO 更新生成并脱离梯度。
+后继状态也用相同冻结策略和因果 NOD 缓存计算，不使用实际采样动作或后续真实动作。
+网络仍是共享边编码器 + 本车编码器 + 局部掩码池化 + 成对/本地风险头，没有新增循环网络。
+本地第三头预测的是**车车或道路实际接触的联合风险**。
+
+执行：
+
+```bash
+python main_training.py --method nod --config configs/current/policy_rollout_safety/05_compact_value.json
+```
+
+输出：
+
+```text
+checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403/05_compact_value/
+```
+
+输入维度变化使旧 Value 权重不兼容，因此只重新初始化 Value；旧控制模型和 04 的结果保留。
+`final_data.json` 继续记录普通/关键起点的正目标数量、拟合前召回率、MAE，以及 `postfit_*`。
+优先看普通起点各风险头的漏报与误差，同时检查完整安全窗口的误报，避免仅把所有预测抬高。
+拟合后的同批指标只能反映训练拟合，不能当作独立预测性能。
+
+训练后可用已有比较脚本，在完全相同的新种子策略轨迹上对照 04：
+
+```bash
+python -m scripts.evaluate_cbf_safety_value_refit \
+  --config configs/current/policy_rollout_safety/05_compact_value.json \
+  --before checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403/04_value_refit/final_safety_value.pth \
+  --seeds 101 202 303 \
+  --output checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403/05_compact_value/prediction_comparison.json
+```
+
+两套 Value 分别使用自己的输入编码，但物理标签、身份、有效掩码必须完全一致。
+比较脚本报告 2 秒风险窗口中的召回率和完整安全窗口中的误报率；正例很少的头需要结合样本量解读。
+这次比较用于判断新候选是否更实用；旧 Value 有更长训练历史，不能据此直接作严格的等预算结构消融结论。
+
+## 上一版：固定 60 轮控制模型，单独修正 Value 拟合
+
+03_control 已完成。本次只处理 Value 预测，使用新增的 04_value_refit.json：
+从 03_control_critical/final 完整模型组初始化，固定 Actor、任务 Critic、消息编码器、NOD，
+只训练 Value 20 轮。奖励、几何标签、网络结构和控制更新规则保持原定义；关闭本阶段 Actor 安全更新。
+延续 75% 普通 / 25% 关键起点、2 秒正风险下界及已有起点缓存。
+
+定位依据：控制训练后 10 轮，实际用于损失的道路正样本中普通/关键起点为 82/2870，
+接触正样本为 629/3078。原有 grouped_mse 将两类来源混合，关键起点占了约 97%/83% 的对应正样本。
+普通起点正目标 MAE 为道路 0.559、接触 0.857，关键起点则为 0.070、0.209。
+同时，2 秒内已观察到正风险却得到非正目标的计数为零：现阶段主要缺口是预测拟合与分布差异，
+不是继续延长已设定的正风险标签窗口。上述是训练诊断，不能单独证明所有漏报的因果来源。
+
+新增 opt-in 的 safety_value_loss_mode="stratified_mse"：
+先按车车/道路/接触头等权，再按正/非正目标分配 0.25/0.75，最后在每个符号组内
+按普通/关键来源分配 0.75/0.25。这样危险缓存的正样本不能仅因数量多就挤占普通起点正样本的拟合。
+某个小批次缺失一种来源或符号时，只对存在的真实样本归一化，不伪造标签。
+这是有意改变拟合分布权重，不是对自然交通风险的无偏估计，也不保证召回一定提升。
+原 grouped_mse 和旧配置行为保留；目标 y、正风险下界与网络输出的物理定义均不改变。
+
+执行：
+
+```bash
+python main_training.py --method nod --config configs/current/policy_rollout_safety/04_value_refit.json
+```
+
+结果位于：
+
+```text
+checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403/04_value_refit/
+```
+
+原有 normal_* / challenge_* 继续报告拟合前误差；新增 postfit_normal_* / postfit_challenge_*
+是在同一批固定目标上拟合后的诊断，用于区分“当前批都拟合不好”和“新轨迹泛化不好”。
+拟合后结果不视为独立评估。查看普通起点召回时必须同时看误报与样本计数，不能只看总体损失。
+本阶段控制器固定，视频中的车辆行为不会因 Value 补训改变；训练结束后先检查 Value，暂不继续控制训练。
+
+## 已完成：20 轮 Value 热身与 60 轮控制微调
 
 接续链路固定为：
 
 ```text
 ppo_cbf_legacy_4cars/.../reward3.00
   → 01_auxiliary/final
-  → 02_control
+  → 02_value_warmup_critical/final
+  → 03_control_critical
 ```
 
 | 阶段 | 轮数 | Actor / 任务 Critic / 消息编码器 | NOD | Safety Value | 安全信号进入 PPO |
 |---|---:|---|---|---|---|
 | 01_auxiliary | 30 | 加载基础策略；全部冻结 | 随机初始化，监督学习 | 随机初始化，独立确定性轨迹拟合 | 关闭 |
-| 02_control 热身 | 前 10 轮 | 继承辅助阶段；全部冻结 | 继承并冻结参数，在线意见仍演化 | 继承辅助阶段 Value，继续拟合 | 关闭 |
-| 02_control 微调 | 后 60 轮 | 更新 Actor、任务 Critic 和消息编码器 | 冻结参数，在线意见仍演化 | 继续跟踪当前策略 | 开启，微调前 10 轮渐增 |
+| 02_control.json：本次 Value 热身 | 20 轮 | 继承辅助阶段；全部冻结 | 继承并冻结参数，在线意见仍演化 | 继承辅助阶段 Value，继续拟合 | 关闭 |
+| 03_control.json：控制微调 | 60 轮 | 更新 Actor、任务 Critic 和消息编码器 | 冻结参数，在线意见仍演化 | 继续跟踪当前策略 | 开启，微调前 10 轮渐增 |
 
 两阶段均为 4 车、CPM_mixed 交叉口分布、种子 5080868027432654403。
 任务奖励、道路边界、碰撞/终止逻辑及基础观测与纯 PPO 对齐；
@@ -61,21 +300,44 @@ NOD/Safety 内部使用多圆几何；任务 CBF 奖励在各分支中均使用�
 辅助阶段采用显式 auxiliary_only 模式：扩展 Actor 第一层时将新增消息/上一动作输入列置零，
 并冻结 Actor、任务 Critic 与消息编码器，避免随机 NOD 改变基础动作分布。
 辅助阶段的奖励不是 NOD/Value 学习质量的直接指标，不要求这 30 轮任务奖励持续上升。
-两阶段都直接采用分组 MSE 和 0.5 秒正风险监督下界，不需要再单独执行 Value 补训。
+两阶段都采用分组 MSE。已完成的辅助阶段使用 0.5 秒正风险下界；
+本次控制阶段将其扩展至 2 秒，并启用下述关键交互起点采样，不需要重跑基础与辅助阶段。
 
-在项目根目录、激活 sigmarl-nod 环境后，先执行：
+基础与辅助阶段已经完成。辅助阶段命令仅保留作为记录，不需要重新执行：
 
 ```bash
 python main_training.py --method nod --config configs/current/policy_rollout_safety/01_auxiliary.json
 ```
 
-完成后再执行：
+20 轮 Value 热身已经完成，以下命令仅保留作为记录，不需要重新执行：
 
 ```bash
 python main_training.py --method nod --config configs/current/policy_rollout_safety/02_control.json
 ```
 
-剩余共 100 轮，不需要执行旧的 01_joint.json。
+热身配置 n_iters=20、safety_barrier_warmup_batches=20，已完成 640 次 Value 优化、81,920 帧采样。
+检查权重确认 Actor、任务 Critic、NOD 与辅助阶段结束时逐张量一致。
+普通起点前/后 5 轮的 2 秒车车提前预警召回为 36.6%/52.6%，
+窗口误报比例为 6.74%/0.43%；这是不同轨迹上的拟合前诊断，并非最终权重独立测试，
+窗口计数也不等于独立事件数。此次不再延长纯热身，改为在策略更新时继续训练 Value。
+
+现在只执行后续控制微调：
+
+```bash
+python main_training.py --method nod --config configs/current/policy_rollout_safety/03_control.json
+```
+
+该配置固定读取 02_value_warmup_critical/final 完整权重组，训练 60 轮，
+safety_barrier_warmup_batches=0，不重复热身。NOD 参数继续冻结；Actor、任务 Critic、
+消息编码器与 Value 继续学习。任务奖励、4 车密度、种子和已有学习率不变。
+安全惩罚权重、任务优势门控强度及意见 α 跨度在前 10 轮从 10% 增至完整强度。
+这表示允许控制器开始学习，不代表 Value 已具备安全保证。
+
+training_init_continue_value_sampling=true 会保留热身后的 Value 采样随机流与兼容的关键起点缓存。
+不重放旧动作或 GRU 状态，每批仍使用当前策略/NOD 重新形成轨迹与上下文。
+控制阶段重新创建优化器，拟合计数从零计入本阶段；由于热身阈值设为零，不会重新冻结控制器，
+安全信号的渐增进度也从本阶段第 1 轮开始。基础、辅助及热身模型保留。
+不需要执行旧的 01_joint.json。
 01_joint.json 保留为从零联合训练的备选，已不属于本接续链路。
 
 统一输出根目录：
@@ -88,19 +350,57 @@ checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403/
 │   ├── final_nod.pth
 │   ├── final_safety_value.pth
 │   └── final_data.json
-└── 02_control/
-    └── 同上，并保留最佳奖励对应的 reward* 完整模型组
+├── 02_value_warmup_critical/
+│   └── final_policy / critic / nod / safety_value.pth 与 final_data.json
+└── 03_control_critical/
+    └── final 完整模型组，以及最佳奖励对应的 reward* 完整模型组
 ```
 
-控制阶段固定读取辅助阶段 final 的整套权重，safety_value_fresh_init=false，
-不会丢弃已学到的 Value。Value 保留权重，但重置拟合计数和优化器，执行 10 轮热身。
-10 轮热身是计算预算，不是 Value 可靠性证明；只有成功完成拟合才计入热身。
+热身从辅助阶段 final 加载；控制微调从热身 final 加载，safety_value_fresh_init=false。
+Value 权重保留，采样缓存延续；已完成的 20 轮热身不重复。
 控制学习率为 Actor/任务 Critic 1e-5、消息编码器 3e-5、Safety Value 3e-4；
 PPO KL 提前停止阈值为 0.005。
 
-控制阶段最佳奖励模型保存产生该轮轨迹的更新前权重；final 保存末次优化后的权重。
+已完成的热身以 final 完整模型组作为后续初始化来源。
+可能保存的最佳奖励模型为产生该轮轨迹的更新前权重；final 保存末次优化后的权重。
 final_data.json 明确标注最后一轮采集奖励不是最终权重重新评估的分数，并记录初始化来源。
 不混用不同轮次的 Actor、NOD 和 Value。当前接续候选尚无训练后的正式性能结论。
+
+## 本次优化：关键交互起点与 2 秒风险下界
+
+仅改变独立 Safety Value 采样与监督；任务奖励、道路语义、Actor 结构、PPO 普通起点、
+安全惩罚权重及意见方差阈值保持原配置。NOD 参数冻结，Value 与控制器按上表更新。
+
+- 32 个 Value 环境中，24 个始终使用普通起点，8 个允许从缓存恢复关键起点。
+  缓存为空时回退普通起点；因此 25% 是分配比例，实际恢复帧比例单独记录。
+- 危险缓存分别保存车辆接触前、道路约束违规前最多 2 秒的全车物理状态。
+  起点必须仍安全且有限，身份连续；不跨重生或回合终止拼接历史。
+- 另建成功避让缓存：起点存在可见邻车的物理碰撞预测（沿用多圆 TTC，预测范围 2 秒），
+  随后完整观察 2 秒，无任何物理约束违规或重生/终止；最后 0.25 秒该车辆对的
+  碰撞预测已消失，且两车中心距离比起点增加超过半个车长。
+  双方原地停车不会仅因 TTC 变大被认定为成功；不完整窗口也不计入成功。
+  这是用于选择训练起点的操作性判据，不是对避让意图的监督标签。
+- 在已有数据的接触、道路、成功避让三类缓存间等概率选择，再在类内随机选择。
+  每类每回合每批最多入库一次；每类容量 128。保存完整物理场景及路线索引，
+  不重放旧动作、旧 Value 目标或旧 GRU 状态；恢复后用当前冻结 NOD 重新形成历史。
+- 使用完整连续时间轨迹，dt=0.05 秒，不压缩时间、不训练对抗车辆。
+  这只是借鉴 D2RL 的关键场景采样思想，不实现其背景车策略或重要性采样估计。
+- 正风险下界只采用实际观测到的物理风险，最多覆盖未来 40 步；成功起点不被赋予正标签。
+  λ 目标保留，只有观察到正风险且其下界更高时才提高回归目标。
+
+日志中的 `normal_*` 为普通起点环境，`challenge_*` 为允许缓存恢复的环境；
+后者在缓存为空时也包含普通起点，不应解读成全部都是危险轨迹。
+`challenging_start_frame_ratio` 表示实际缓存恢复帧占比，
+`collision/road/resolved_starts_added` 与对应 `*_start_buffer_size` 记录缓存来源。
+原有后缀诊断继续保留；新增 `window_*`、`normal_window_*`、`challenge_window_*`
+明确报告 2 秒范围内的预警召回和误报。未观察完整 2 秒且无正风险的窗口不计作负样本。
+这些都是拟合前训练诊断，不是独立测试集结果，也不能把关键采样组与普通组直接合并为自然碰撞率。
+意见侧新增 applied / variance_blocked / imminent_blocked 比率，分母为意见可用且处于安全侧的
+有效车辆对；阻断原因可以重叠。它们用于确认原有方差门槛是否使自适应 α 很少生效。
+
+已完成热身位于 `02_value_warmup_critical/`；新控制结果写入 `03_control_critical/`，
+与旧 `02_control/`、`02_control_critical/` 隔离；历史权重保留。
+本次单元及小规模接续测试只能确认采样、恢复、标签和冻结链路，不能预先确认性能提升。
 
 ## 统一瞬时风险的物理含义
 
@@ -158,10 +458,11 @@ g_{ij}=\max\left(-1,\frac{b-d_{ij}}{s_d}\right).
 它不是“精确预测未来 6.4 秒”：当前批次可见后缀长度不同，
 更远的风险由自举近似，而且取决于当前策略。
 
-保留已有 0.5 秒观测风险下界，避免短期已发生正风险被回归目标压到安全侧：
+控制阶段使用 2 秒观测风险下界，避免已观察到的正风险被回归目标压到安全侧
+（已完成的辅助阶段仍记录为 0.5 秒）：
 
 \[
-f_{t,h}=\max_{1\leq k\leq H_{t,h}}\gamma^k[g_{t+k,h}]_+,\qquad H_{t,h}\leq10.
+f_{t,h}=\max_{1\leq k\leq H_{t,h}}\gamma^k[g_{t+k,h}]_+,\qquad H_{t,h}\leq40.
 \]
 
 仅 \(f_{t,h}>0\) 时将目标提高到 \(\max(y^\lambda_{t,h},f_{t,h})\)。
@@ -217,7 +518,7 @@ Safety Value 在自己的确定性轨迹上更新。
 
 ## 最少的检查与可视化
 
-无需单独运行长验证阶段。辅助阶段结束后可进入控制阶段，程序内部自动完成 Value 热身。
+无需单独运行长验证阶段。20 轮 Value 热身已完成，当前控制配置不再重复热身。
 关键日志包括：各类目标正风险占比、正风险漏判/低估指标、观测下界抬高计数、
 barrier_enabled/ready/ramp/weight、opinion_alpha_effective_span、
 opinion_applied_count、opinion_pair_flip_rate、opinion_advantage_changed_rate、
@@ -227,15 +528,16 @@ actor_updates 与 KL 提前停止。它们是机制/训练采样诊断，不是�
 
 ~~~bash
 python main_testing.py --method nod \
-  --model-path checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403/02_control \
-  --scenario intersection_3 --env-seed 101 --no-speed-print
+  --model-path checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403/03_control_critical \
+  --checkpoint final --scenario intersection_3 --env-seed 101 --no-speed-print
 ~~~
 
 同样可以把模型路径改为 01_auxiliary，在同场景/种子下比较。
 界面保留 A1 对邻车的 \(z/\alpha\)，以及道路风险 g/V；
 α 显示读取该权重的渐增状态，不会把未完全启用的跨度显示成满跨度。
 视频及数据路径由 [Test output] 输出，位于对应模型目录的 visualization/ 中。
-可视化默认使用该目录最佳奖励完整模型组，不是自动选择 final。
+上述命令显式选择 final，展示 60 轮微调结束后的完整模型组。
+省略 --checkpoint 或指定 --checkpoint best 时，仍选择最高奖励模型；当前 reward3.07 来自第 2 轮，不能代表第 60 轮策略。
 
 优先观察车辆沿参考车道行驶、相邻会车不过度减速、
 真正交叉冲突能提前调整动作，并结合碰撞、速度与堵塞判断性能。
@@ -244,5 +546,5 @@ python main_testing.py --method nod \
 
 本次配置恢复旧 CBF PPO 的任务环境，替代此前物理路面并集训练分支。
 旧目录 ppo_cbf_physical_4cars、nod_policy_rollout_safety_4cars 及 nod_policy_rollout_safety 中的模型保留；
-运行中的旧进程不会自动读取修改；基础 PPO 已完成后，按上述辅助学习、控制微调顺序执行即可。
+运行中的旧进程不会自动读取修改；基础 PPO 与辅助学习均已完成，20 轮 Value 热身也已完成，现在只需执行上述 03_control.json 命令。
 可视化车辆数仍由所选测试场景决定，4 车只限定训练密度。

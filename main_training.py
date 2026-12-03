@@ -38,6 +38,12 @@ if method == "ppo" and (any(getattr(parameters, name) for name in (
 print(f"[INFO] Config: {config_file}; safety mode: {parameters.safety_control_mode}; output: {parameters.where_to_save}")
 print(f"[INFO] Task reward: {parameters.reward_profile}; "
       f"NOD={parameters.is_using_nod_opinion}; Safety Value={parameters.is_using_safety_value_shadow}")
+if parameters.is_using_safety_value_shadow:
+    print(f"[INFO] Value inputs={parameters.safety_value_input_mode}; "
+          f"neighbor pooling={parameters.safety_value_pooling}; "
+          f"Value GRU={parameters.safety_value_recurrent}")
+    print(f"[INFO] Value labels={parameters.safety_value_label_mode}; "
+          f"sign gap={parameters.safety_value_label_gap}")
 if parameters.reward_profile == "cbf_vehicle":
     print(f"[INFO] CBF reward: alpha={parameters.cbf_reward_alpha}/s; "
           f"fixed scale={parameters.cbf_reward_normalizer}m^2/s; "
@@ -64,6 +70,11 @@ if parameters.safety_control_mode == "dgppo":
         print(f"[INFO] Safety Value loss: {parameters.safety_value_loss_mode}; "
               f"observed floor={parameters.safety_value_observed_floor_seconds}s; "
               f"positive group fraction={parameters.safety_value_positive_loss_fraction}")
+    if parameters.safety_value_challenging_fraction:
+        print(f"[INFO] Safety Value starts: critical fraction={parameters.safety_value_challenging_fraction}; "
+              f"lookback={parameters.safety_value_start_lookback * parameters.dt:g}s; "
+              f"include resolved interactions={parameters.safety_value_successful_interactions}; "
+              "ordinary PPO sampling unchanged")
 print(f"[INFO] Actor opinion input: {parameters.nod_actor_opinion_mode}")
 if parameters.is_using_action_envelope_training:
     print(f"[INFO] Action envelope: sampled-action PPO penalty; horizon={parameters.action_envelope_horizon}s; "

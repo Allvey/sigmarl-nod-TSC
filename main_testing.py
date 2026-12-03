@@ -30,6 +30,8 @@ from utilities.envelope_prediction_audit import EnvelopePredictionAudit, AUDIT_V
 parser = argparse.ArgumentParser(description="Visualize NOD, task-only PPO or SigmaRL in one or more scenarios.")
 parser.add_argument("--method", choices=("nod", "ppo", "sigmarl"), default="nod")
 parser.add_argument("--model-path", help="Override the selected method's fixed checkpoint directory.")
+parser.add_argument("--checkpoint", choices=("best", "final"), default="best",
+                    help="Select highest-reward or final weights; default: best.")
 parser.add_argument("--env-seed", type=int, default=101,
                     help="Rollout/environment seed; default matches paper evaluation (101).")
 parser.add_argument("--rule-assignment-seed", type=int, default=123,
@@ -92,6 +94,7 @@ if args.scenarios:
     for scenario in args.scenarios:
         command = [sys.executable, str(Path(__file__).resolve()),
                    "--method", args.method, "--model-path", args.model_path, "--scenario", scenario,
+                   "--checkpoint", args.checkpoint,
                    "--max-steps", str(args.max_steps), "--rule-fraction", str(args.rule_fraction),
                    "--rule-assignment-seed", str(args.rule_assignment_seed)]
         if args.env_seed is not None:
@@ -122,7 +125,14 @@ rule_lateral_accel_limit = 1.8  # 弯道限速参数；原值0.6。路径控制�
 rule_non_yielding_emergency_ttc = 0.45  # s；非避让车辆仅在碰撞迫近时紧急制动。
 
 try:
-    _, path_to_json_file, checkpoint_prefix = select_best_checkpoint(Path(path))
+    if args.checkpoint == "final":
+        checkpoint_prefix = "final"
+        path_to_json_file = Path(path) / "final_data.json"
+        for filename in ("final_data.json", "final_policy.pth"):
+            if not (Path(path) / filename).is_file():
+                raise FileNotFoundError(f"Missing final checkpoint file: {Path(path) / filename}")
+    else:
+        _, path_to_json_file, checkpoint_prefix = select_best_checkpoint(Path(path))
     # Load parameters from the saved json file
     with open(path_to_json_file, "r") as file:
         data = json.load(file)
@@ -147,7 +157,7 @@ try:
         parameters.is_save_eval_results = False
         parameters.is_load_model = True
         parameters.is_continue_train = False
-        parameters.is_load_final_model = False
+        parameters.is_load_final_model = args.checkpoint == "final"
         parameters.is_load_out_td = False
         parameters.is_add_noise = False
         if args.env_seed is not None:
@@ -252,7 +262,7 @@ try:
         with open(os.path.join(test_output, "test_setup.json"), "w") as setup_file:
             json.dump(dict(method=args.method, scenario=parameters.scenario_type, n_agents=parameters.n_agents,
                            environment_backend="current_shared_visualization",
-                           model_path=os.path.abspath(path), checkpoint=parameters.model_name,
+                           model_path=os.path.abspath(path), checkpoint=checkpoint_prefix,
                            environment_seed=parameters.seed, max_steps=parameters.max_steps,
                            rule_fraction=rule_fraction, rule_vehicles=rule_vehicles,
                            deterministic_actions=not args.stochastic_actions,

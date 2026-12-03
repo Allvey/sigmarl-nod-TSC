@@ -299,6 +299,70 @@ def test_invalid_start_configuration(kwargs):
     assert Parameters.from_dict({}).safety_value_challenging_fraction == 0.
 
 
+def resolved_rollout():
+    td = start_rollout()
+    for prefix in (('agents', 'info'), ('next', 'agents', 'info')):
+        info = td[prefix]
+        info['safety_margins'].fill_(-1.)
+        info['safety_reset_state'].zero_()
+        # A nearby pair separates after a collision prediction, without contact.
+        info['safety_reset_state'][:, :, 1, 0] = torch.linspace(.3, .7, 5)
+        info['nod_neighbor_indices'] = torch.tensor([1, 0]).view(1, 1, 2, 1).expand(2, 5, 2, 1).clone()
+        info['nod_conflict_valid'] = torch.zeros(2, 5, 2, 1, dtype=torch.bool)
+        info['nod_ttc'] = torch.full((2, 5, 2, 1), 2.)
+        info['nod_edge_mask'] = torch.ones(2, 5, 2, 1, dtype=torch.bool)
+        info['nod_conflict_valid'][:, 0] = True
+        info['nod_ttc'][:, 0] = .8
+    return td
+
+
+def test_resolved_interactions_store_safe_starts_without_changing_labels():
+    p = Parameters(n_agents=2, safety_value_start_lookback=3,
+                   safety_value_successful_interactions=True)
+    starts, td = SafetyStartBuffer(p), resolved_rollout()
+    labels = td['agents', 'info', 'safety_margins'].clone()
+    m = starts.update(td)
+    assert m['resolved_starts_added'] == 2  # One per environment episode, not directed pair.
+    assert m['collision_starts_added'] == m['road_starts_added'] == 0
+    torch.testing.assert_close(starts.pools['resolved'].buffer[0],
+                               td['agents', 'info', 'safety_reset_state'][0, 0])
+    torch.testing.assert_close(labels, td['agents', 'info', 'safety_margins'])
+    restored = SafetyStartBuffer(p)
+    assert restored.load_state_dict(starts.state_dict())
+    assert restored.pools['resolved'].valid_size == 2
+    p.safety_value_successful_interactions = False
+    assert not SafetyStartBuffer(p).load_state_dict(starts.state_dict())
+
+
+@pytest.mark.parametrize('broken', ['reset', 'done', 'unsafe', 'missing', 'unresolved',
+                                  'stationary', 'truncated', 'nonfinite', 'no_conflict'])
+def test_success_mining_rejects_censored_unsafe_or_unresolved_interactions(broken):
+    p = Parameters(n_agents=2, safety_value_start_lookback=3,
+                   safety_value_successful_interactions=True)
+    starts, td = SafetyStartBuffer(p), resolved_rollout()
+    info, nxt = td['agents', 'info'], td['next', 'agents', 'info']
+    if broken == 'reset':
+        nxt['nod_ego_generation'][:, 2:] += 1
+    elif broken == 'done':
+        td['next', 'done'][:, 2] = True
+    elif broken == 'unsafe':
+        nxt['safety_margins'][:, 2, :, 2] = 1.
+    elif broken == 'missing':
+        info['nod_neighbor_indices'][:, 2] = -1
+    elif broken == 'unresolved':
+        info['nod_conflict_valid'][:] = True
+        info['nod_ttc'][:] = .8
+    elif broken == 'stationary':
+        info['safety_reset_state'][:, :, 1, 0] = .3
+    elif broken == 'truncated':
+        td = td[:, :3]
+    elif broken == 'nonfinite':
+        info['safety_reset_state'][:, 2] = float('nan')
+    else:
+        info['nod_conflict_valid'][:] = False
+    assert starts.update(td)['resolved_starts_added'] == 0
+
+
 def test_replayed_mixed_scenario_uses_recorded_map_and_partial_resets():
     from torchrl.envs.libs.vmas import VmasEnv
     from scenarios.road_traffic import ScenarioRoadTraffic

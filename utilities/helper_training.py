@@ -864,6 +864,11 @@ class Parameters:
         is_using_safety_value_shadow: bool = False,
         safety_value_hidden_dim: int = 64,
         safety_value_opinion_context: bool = False,
+        safety_value_input_mode: str = "legacy",
+        safety_value_pooling: str = "mean",
+        safety_value_recurrent: bool = False,
+        safety_value_label_mode: str = "legacy",
+        safety_value_label_gap: float = 0.0,
         safety_value_fresh_init: bool = False,
         safety_value_lr: float = 3e-4,
         safety_value_gamma: float = 0.99,
@@ -880,6 +885,7 @@ class Parameters:
         safety_value_challenging_fraction: float = 0.0,
         safety_value_start_buffer_size: int = 128,
         safety_value_start_lookback: int = 10,
+        safety_value_successful_interactions: bool = False,
         # Stage 8B: fixed barrier on PPO advantages; legacy JSON keeps Stage 7.
         safety_control_mode: str = "legacy_q",
         dgppo_lambda: float = 0.95,
@@ -922,6 +928,7 @@ class Parameters:
         nod_training_mode: str = "joint",
         nod_candidate_init_mode: str = "behavior",
         training_init_checkpoint: str = None,
+        training_init_continue_value_sampling: bool = False,
         # Stage 6: independent temporal deadlock prediction.
         is_using_deadlock_critic: bool = True,
         deadlock_horizons=None,
@@ -1160,10 +1167,62 @@ class Parameters:
         self.road_safety_geometry = road_safety_geometry
         self.safety_road_scale = safety_road_scale
         self.safety_value_opinion_context = safety_value_opinion_context
+        if safety_value_input_mode not in {'legacy', 'compact_v1'}:
+            raise ValueError('safety_value_input_mode must be legacy or compact_v1')
+        if safety_value_input_mode == 'compact_v1' and not (
+                is_using_nod_actor and is_using_nod_opinion and nod_freeze_training
+                and vehicle_risk_geometry == 'multi_circle' and n_points_short_term >= 3
+                and not safety_value_opinion_context):
+            raise ValueError('Compact Value requires frozen causal NOD, multi-circle geometry, '
+                             'three route points, and safety_value_opinion_context=False')
+        self.safety_value_input_mode = safety_value_input_mode
+        if safety_value_pooling not in {'mean', 'attention'}:
+            raise ValueError('safety_value_pooling must be mean or attention')
+        if safety_value_pooling == 'attention' and safety_value_input_mode != 'compact_v1':
+            raise ValueError('Attention Value pooling requires compact_v1 inputs')
+        self.safety_value_pooling = safety_value_pooling
+        if safety_value_recurrent and not (
+                safety_value_input_mode == 'compact_v1' and nod_training_mode == 'value_only'
+                and not is_using_safety_constraint and not dgppo_opinion_alpha
+                and safety_control_mode == 'dgppo'):
+            raise ValueError('Recurrent Value currently requires compact DGPPO value_only training '
+                             'with Actor safety updates and opinion alpha disabled')
+        self.safety_value_recurrent = safety_value_recurrent
+        if safety_value_label_mode not in {'legacy', 'independent_geometry'}:
+            raise ValueError('Unknown safety_value_label_mode')
+        if not math.isfinite(safety_value_label_gap) or not 0 <= safety_value_label_gap < 1:
+            raise ValueError('safety_value_label_gap must be finite in [0, 1)')
+        if safety_value_label_mode == 'independent_geometry' and not (
+                safety_value_input_mode == 'compact_v1' and safety_value_recurrent
+                and safety_control_mode == 'dgppo' and nod_training_mode == 'value_only'
+                and nod_freeze_training and not is_using_safety_constraint
+                and safety_value_loss_mode == 'stratified_mse'
+                and 0 < safety_value_challenging_fraction < 1):
+            raise ValueError('Independent geometry labels require recurrent compact DGPPO value_only '
+                             'with frozen NOD, stratified loss, mixed starts and no Actor safety updates')
+        if safety_value_label_mode == 'legacy' and safety_value_label_gap != 0:
+            raise ValueError('Label gap requires independent_geometry mode')
+        if safety_value_label_mode == 'independent_geometry' and (
+                safety_value_rollout_steps < 1 or safety_value_num_envs < 1
+                or safety_value_minibatch_size < 1):
+            raise ValueError('Independent geometry requires positive sampling dimensions')
+        if safety_value_label_mode == 'independent_geometry':
+            sequence_batch = max(1, safety_value_minibatch_size // safety_value_rollout_steps)
+            envs = safety_value_num_envs
+            critical = max(1, round(envs * safety_value_challenging_fraction))
+            if (sequence_batch < 2 or envs % sequence_batch
+                    or critical >= envs or critical % (envs // sequence_batch)
+                    or (envs - critical) % (envs // sequence_batch)):
+                raise ValueError('Independent geometry needs exact mixed-source sequence batches')
+        self.safety_value_label_mode = safety_value_label_mode
+        self.safety_value_label_gap = safety_value_label_gap
         if safety_value_fresh_init and not (
                 safety_value_opinion_context and is_using_safety_value_shadow
                 and safety_training_mode == 'finetune' and training_init_checkpoint
-                and nod_freeze_training and safety_barrier_warmup_batches >= 1):
+                and nod_freeze_training and safety_barrier_warmup_batches >= 1) and not (
+                safety_value_input_mode == 'compact_v1' and is_using_safety_value_shadow
+                and training_init_checkpoint and nod_training_mode == 'value_only'
+                and nod_freeze_training and not is_using_safety_constraint):
             raise ValueError('Fresh Safety Value initialization requires a pinned frozen-NOD '
                              'fine-tune with a positive Value-only warmup')
         self.safety_value_fresh_init = safety_value_fresh_init
@@ -1185,6 +1244,7 @@ class Parameters:
         self.safety_value_challenging_fraction = safety_value_challenging_fraction
         self.safety_value_start_buffer_size = safety_value_start_buffer_size
         self.safety_value_start_lookback = safety_value_start_lookback
+        self.safety_value_successful_interactions = safety_value_successful_interactions
         self.safety_control_mode = safety_control_mode
         self.dgppo_lambda = dgppo_lambda
         self.dgppo_alpha = dgppo_alpha
@@ -1233,10 +1293,10 @@ class Parameters:
             raise ValueError("Invalid DGPPO safety parameters")
         if safety_control_mode == "dgppo" and (
                 is_using_safety_critic
-                or safety_value_loss_mode not in {"mse", "grouped_mse"} or not math.isfinite(dt) or dt <= 0
-                or dgppo_alpha * dt >= 1 or safety_value_challenging_fraction != 0
+                or safety_value_loss_mode not in {"mse", "grouped_mse", "stratified_mse"} or not math.isfinite(dt) or dt <= 0
+                or dgppo_alpha * dt >= 1
                 or is_observe_ref_path_other_agents):
-            raise ValueError("DGPPO requires no old Q, MSE, 0 < alpha*dt < 1, and ordinary starts")
+            raise ValueError("DGPPO requires no old Q, MSE, and 0 < alpha*dt < 1")
         if (not isinstance(dgppo_opinion_alpha, bool)
                 or not math.isfinite(dgppo_alpha_span) or dgppo_alpha_span < 0
                 or isinstance(dgppo_alpha_gain, bool)
@@ -1343,6 +1403,11 @@ class Parameters:
         self.nod_training_mode = nod_training_mode
         self.nod_candidate_init_mode = nod_candidate_init_mode
         self.training_init_checkpoint = training_init_checkpoint
+        if (not isinstance(training_init_continue_value_sampling, bool)
+                or (training_init_continue_value_sampling and
+                    (not training_init_checkpoint or not is_using_safety_value_shadow))):
+            raise ValueError("Continuing Value sampling requires a training initialization and Safety Value")
+        self.training_init_continue_value_sampling = training_init_continue_value_sampling
         if safety_control_mode == 'barrier_opinion' and (
                 not 0 < safety_barrier_kappa_min <= safety_barrier_kappa_max < 1
                 or not math.isclose((safety_barrier_kappa_min + safety_barrier_kappa_max) / 2,
@@ -1359,12 +1424,16 @@ class Parameters:
                     (not is_using_safety_value_shadow or is_using_prioritized_marl))):
             raise ValueError("Invalid Stage-8B fixed barrier configuration")
         if (not math.isfinite(safety_value_challenging_fraction)
+                or not isinstance(safety_value_successful_interactions, bool)
                 or not 0 <= safety_value_challenging_fraction < 1
                 or (safety_value_challenging_fraction > 0 and safety_value_num_envs < 2)
                 or any(not isinstance(v, int) or v < 1 for v in (
                     safety_value_start_buffer_size, safety_value_start_lookback))):
             raise ValueError("Invalid Stage-8A challenging start configuration")
-        if (safety_value_loss_mode not in {"legacy", "balanced", "mse", "grouped_mse"}
+        if (safety_value_loss_mode == "stratified_mse" and
+                (safety_control_mode != "dgppo" or not 0 < safety_value_challenging_fraction < 1)):
+            raise ValueError("Stratified Value loss requires DGPPO and mixed ordinary/critical starts")
+        if (safety_value_loss_mode not in {"legacy", "balanced", "mse", "grouped_mse", "stratified_mse"}
                 or not math.isfinite(safety_value_observed_floor_seconds)
                 or safety_value_observed_floor_seconds < 0
                 or not 0 < safety_value_positive_loss_fraction < 1

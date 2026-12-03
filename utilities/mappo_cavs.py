@@ -621,23 +621,36 @@ def mappo_cavs(parameters: Parameters):
         if parameters.safety_value_fresh_init:
             with open(prefix + '_data.json', encoding='utf-8') as handle:
                 source_parameters = json.load(handle)['parameters']
-            if source_parameters.get('is_using_safety_value_shadow', True):
+            compact_fresh = parameters.safety_value_input_mode == 'compact_v1'
+            if source_parameters.get('is_using_safety_value_shadow', True) and not compact_fresh:
                 raise ValueError('Fresh Value initialization requires a policy/NOD-only source stage')
             for key in ('n_agents', 'reward_profile', 'road_safety_geometry', 'safety_boundary_margin',
                         'safety_road_scale', 'vehicle_risk_geometry', 'vehicle_circle_count',
                         'vehicle_clearance_buffer'):
                 if source_parameters.get(key) != getattr(parameters, key):
                     raise ValueError(f'Policy-only source differs from control configuration: {key}')
-            print('[INFO] Fresh Safety Value; Actor/critic/messages frozen for '
-                  f'{parameters.safety_barrier_warmup_batches} Value fitting batches')
+            if compact_fresh:
+                if parameters.training_init_continue_value_sampling:
+                    sampler_checkpoint = torch.load(value_path, map_location=parameters.device)
+                    safety_value_manager.sampler_state = sampler_checkpoint['sampler_state']
+                    safety_value_manager.start_buffer_state = sampler_checkpoint.get('start_buffer_state')
+                print('[INFO] Fresh compact Safety Value (13 node / 16 pair, '
+                      f'pooling={parameters.safety_value_pooling}); Actor/Critic/NOD fixed')
+            else:
+                print('[INFO] Fresh Safety Value; Actor/critic/messages frozen for '
+                      f'{parameters.safety_barrier_warmup_batches} Value fitting batches')
         elif auxiliary_only and not os.path.isfile(value_path):
             print('[INFO] Auxiliary-only: fresh Safety Value; base Actor/Critic/messages fixed')
         elif not safety_value_manager.load_if_available(
-                value_path, load_optimizer=not (finetune or value_only), continue_sampler=value_only):
+                value_path, load_optimizer=not (finetune or value_only),
+                continue_sampler=value_only or parameters.training_init_continue_value_sampling):
             raise ValueError('Training initialization requires a compatible Safety Value checkpoint')
         if finetune or value_only:
             safety_value_manager.updates = safety_value_manager.rollouts = safety_value_manager.frames = 0
             safety_value_manager.barrier_fit_batches = 0
+        if parameters.training_init_continue_value_sampling:
+            print('[INFO] Continuing Value sampling RNG and compatible critical-start buffers; '
+                  'control ramp starts from the new phase')
         print(f'[INFO] Initialized experiment from {prefix}; output: {parameters.where_to_save}')
 
     # Load an existing model or train a new model?
@@ -962,6 +975,11 @@ def mappo_cavs(parameters: Parameters):
         ))
 
     pbar = tqdm(total=parameters.n_iters, desc="epi_rew_mean = 0")
+    wandb_init_attempted = False
+    local_metrics_path = os.path.join(parameters.where_to_save, "training_metrics.jsonl")
+    with open(local_metrics_path, "w", encoding="utf-8"):
+        pass
+    print(f"[INFO] Live training metrics: {local_metrics_path}")
 
     episode_reward_mean_list = []
     collision_agents_rate_list = []
@@ -982,9 +1000,13 @@ def mappo_cavs(parameters: Parameters):
     aligned_best_score = -math.inf
     try:
         for tensordict_data in collector:
-            if safety_value_manager.enabled and parameters.safety_value_opinion_context:
+            if safety_value_manager.enabled and (parameters.safety_value_opinion_context
+                                                 or safety_value_manager.compact):
                 from utilities.nod_marl.value_context import prepare_value_successors
                 prepare_value_successors(tensordict_data, policy)
+                if safety_value_manager.compact:
+                    from utilities.nod_marl.compact_value import prepare_compact_intents
+                    prepare_compact_intents(tensordict_data, policy)
             # Snapshot the same pre-PPO policy on an isolated deterministic rollout.
             shadow_data, shadow_seconds = shadow_sampler.collect() if shadow_sampler else (None, 0.)
             tensordict_data.set(
@@ -1612,42 +1634,48 @@ def mappo_cavs(parameters: Parameters):
                 if pbar.n % 10 == 0:
                     print(f"Learning rate updated to {param_group['lr']}.")
 
-            # Compute collision metrics and upload key metrics to wandb
-            if wandb is not None and getattr(wandb, "run", None) is None:
-                # Initialize wandb late if not already initialized
+            # Always persist locally before attempting optional network logging.
+            log_payload = {
+                "reward/episode_mean": episode_reward_mean,
+                "collision/agents_rate": collision_agents_rate,
+                "collision/lanelets_rate": collision_lanelets_rate,
+                "collision/total_rate": collision_total_rate,
+            }
+
+            # Log current learning rate
+            try:
+                current_lr = float(optim.param_groups[0]["lr"])  # main optimizer LR
+                log_payload["optim/lr"] = current_lr
+            except Exception:
+                pass
+
+            if last_loss_value is not None:
+                log_payload["loss/total"] = last_loss_value
+            for metric_name, metric_value in last_nod_metrics.items():
+                log_payload[f"nod/{metric_name}"] = metric_value
+            for metric_name, metric_value in safety_metrics.items():
+                log_payload[f"safety/{metric_name}"] = metric_value
+            for metric_name, metric_value in safety_value_metrics.items():
+                log_payload[f"safety_value/{metric_name}"] = metric_value
+            for metric_name, metric_value in deadlock_metrics.items():
+                log_payload[f"deadlock/{metric_name}"] = metric_value
+            with open(local_metrics_path, "a", encoding="utf-8") as metrics_file:
+                metrics_file.write(json.dumps({"iteration": int(pbar.n) + 1,
+                                               **log_payload}) + "\n")
+
+            if (wandb is not None and getattr(wandb, "run", None) is None
+                    and not wandb_init_attempted):
+                wandb_init_attempted = True
                 try:
                     wandb.init(
                         project=os.getenv("WANDB_PROJECT", "sigmarl-traffic"),
                         name=os.getenv("WANDB_RUN_NAME", "mappo-cavs"),
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[WARN] W&B initialization failed ({type(exc).__name__}); "
+                          "no retries this run. Local metrics remain available.")
 
             if wandb is not None and getattr(wandb, "run", None) is not None:
-                log_payload = {
-                    "reward/episode_mean": episode_reward_mean,
-                    "collision/agents_rate": collision_agents_rate,
-                    "collision/lanelets_rate": collision_lanelets_rate,
-                    "collision/total_rate": collision_total_rate,
-                }
-
-                # Log current learning rate
-                try:
-                    current_lr = float(optim.param_groups[0]["lr"])  # main optimizer LR
-                    log_payload["optim/lr"] = current_lr
-                except Exception:
-                    pass
-
-                if last_loss_value is not None:
-                    log_payload["loss/total"] = last_loss_value
-                for metric_name, metric_value in last_nod_metrics.items():
-                    log_payload[f"nod/{metric_name}"] = metric_value
-                for metric_name, metric_value in safety_metrics.items():
-                    log_payload[f"safety/{metric_name}"] = metric_value
-                for metric_name, metric_value in safety_value_metrics.items():
-                    log_payload[f"safety_value/{metric_name}"] = metric_value
-                for metric_name, metric_value in deadlock_metrics.items():
-                    log_payload[f"deadlock/{metric_name}"] = metric_value
                 wandb.log(log_payload, step=pbar.n)
 
             pbar.update()
@@ -1656,7 +1684,7 @@ def mappo_cavs(parameters: Parameters):
         if shadow_sampler:
             shadow_sampler.close()
 
-    if candidate_only or auxiliary_only or value_only or parameters.safety_value_opinion_context:
+    if candidate_only or auxiliary_only or value_only or parameters.safety_value_opinion_context or safety_value_manager.compact:
         # Candidate quality is independent of the frozen behavior reward, so
         # keep the complete diagnostics without selecting NOD by that reward.
         save_data.episode_reward_mean_list = episode_reward_mean_list
@@ -1669,10 +1697,10 @@ def mappo_cavs(parameters: Parameters):
         save_data.safety_value_metrics_list = safety_value_metrics_list
         if episode_reward_mean_list:
             parameters.episode_reward_mean_current = episode_reward_mean_list[-1]
-        if not parameters.safety_value_opinion_context:
+        if not (parameters.safety_value_opinion_context or safety_value_manager.compact):
             save(parameters=parameters, save_data=save_data)
-        if auxiliary_only or value_only or parameters.safety_value_opinion_context:
-            if parameters.safety_value_opinion_context:
+        if auxiliary_only or value_only or parameters.safety_value_opinion_context or safety_value_manager.compact:
+            if parameters.safety_value_opinion_context or safety_value_manager.compact:
                 save_data.checkpoint_selection = dict(
                     weights_timing='after_final_optimization',
                     reward_source='last_rollout_before_final_optimization_not_final_model_score',
@@ -1681,7 +1709,8 @@ def mappo_cavs(parameters: Parameters):
                     bundle=('final_policy_critic_nod_safety_value' if safety_value_manager.enabled
                             else 'final_policy_critic_nod'),
                     road_geometry=parameters.road_safety_geometry,
-                    value_context='causal_opinion_history' if safety_value_manager.enabled else 'disabled',
+                    value_context=('compact_v1' if safety_value_manager.compact else
+                                   'causal_opinion_history' if safety_value_manager.enabled else 'disabled'),
                 )
             with open(parameters.where_to_save + 'final_data.json', 'w') as handle:
                 json.dump(save_data.to_dict(), handle, indent=4)

@@ -28,18 +28,31 @@ def compare_rollout(before, after, rollout):
     terminal = done.bool().reshape(*rollout.batch_size, 1, 1)
     predictions, residuals, masks = {}, {}, []
     for label, manager in (("before", before), ("after", after)):
-        value, next_value = manager.model(current), manager.model(following)
-        next_value = torch.where(terminal, following["g"], next_value)
+        own_current, own_next = manager.state(rollout), manager.state(rollout.get('next'))
+        for reference, own in ((current, own_current), (following, own_next)):
+            torch.testing.assert_close(reference.get('physical_g', reference['g']),
+                                       own.get('physical_g', own['g']))
+            for name in ('ego_gen', 'other_gen'):
+                torch.testing.assert_close(reference[name], own[name])
+            # A disabled collision head is absent, never a prediction of safety.
+            torch.testing.assert_close(reference['valid'][..., :-1], own['valid'][..., :-1])
+        if hasattr(manager, 'transition_values'):
+            value, next_value = manager.transition_values(own_current, own_next, done)
+        else:
+            value, next_value = manager.model(own_current), manager.model(own_next)
+        next_value = torch.where(terminal, own_next["g"], next_value)
         alpha = constraint_alpha(value, alpha=p.dgppo_alpha,
                                  road_safe_alpha=p.dgppo_road_alpha_safe,
                                  road_recovery_alpha=p.dgppo_road_alpha_recovery)
-        _, details = dgppo_advantage(torch.zeros_like(value[..., :1]), current, following,
+        _, details = dgppo_advantage(torch.zeros_like(value[..., :1]), own_current, own_next,
                                     value, next_value, dt=p.dt, alpha=alpha,
                                     eps=p.dgppo_eps, weight=0.)
         predictions[label], residuals[label] = value, details["delta"]
         masks.append(details["valid"])
 
     valid = masks[0] & masks[1]
+    current = {**current, 'g': current.get('physical_g', current['g'])}
+    following = {**following, 'g': following.get('physical_g', following['g'])}
     horizon = after.observed_floor_steps
     observed, steps = observed_risk_window(current, following, valid, done,
                                            p.safety_value_gamma, horizon)
@@ -74,13 +87,16 @@ def summarize(by_seed):
     return total
 
 
-def evaluate_seed(config, after_path, seed):
-    p = Parameters.from_json(config)
+def evaluate_seed(config, after_path, seed, before_path=None):
     after_config = Parameters.from_json(config)
-    before_prefix = Path(p.training_init_checkpoint)
+    before_prefix = Path(after_config.training_init_checkpoint)
     if before_prefix.name != "final":
         raise ValueError("The refit config must start from an auxiliary final checkpoint")
 
+    # Load behavior and the old Value with their own feature contract. Sampling
+    # uses the new config, so the same trajectory also carries compact fields.
+    metadata = json.loads(Path(str(before_prefix)+'_data.json').read_text())
+    p = Parameters.from_dict(metadata['parameters'])
     p.where_to_save = str(before_prefix.parent) + "/"
     p.is_load_model = p.is_load_final_model = True
     p.is_continue_train = False
@@ -92,11 +108,25 @@ def evaluate_seed(config, after_path, seed):
         before = env.scenario.safety_value_manager
         if not before.last_load_info.startswith("loaded shadow Value"):
             raise ValueError(f"Could not load auxiliary Value at {before_prefix}_safety_value.pth")
-        after = SafetyValueManager(after_config, before.contract["observation_dim"], before.observation_key)
+        raw_observation_dim = before.contract['observation_dim']
+        if before_path is not None:
+            metadata_path = Path(str(before_path).replace('_safety_value.pth', '_data.json'))
+            if metadata_path.is_file():
+                reference = Parameters.from_dict(json.loads(metadata_path.read_text())['parameters'])
+                reference.seed = seed
+                before = SafetyValueManager(reference, raw_observation_dim, before.observation_key)
+            if not before.load_if_available(before_path):
+                raise ValueError(f'Could not load reference Value at {before_path}')
+        after = SafetyValueManager(after_config, raw_observation_dim, before.observation_key)
         if not after.load_if_available(after_path):
             raise ValueError(f"Could not load refitted Value at {after_path}")
-        sampler = DeterministicSafetySampler(p, policy, env.scenario.nod_manager, before)
+        sampling = Parameters.from_json(config)
+        sampling.seed = seed
+        sampler = DeterministicSafetySampler(sampling, policy, env.scenario.nod_manager, before)
         rollout, _ = sampler.collect()
+        if after.compact and not before.compact:
+            from utilities.nod_marl.compact_value import prepare_compact_intents
+            prepare_compact_intents(rollout, sampler.policy)
         return compare_rollout(before, after, rollout)
     finally:
         if sampler is not None:
@@ -109,6 +139,7 @@ def main():
     parser.add_argument("--config", default=DEFAULT_CONFIG)
     parser.add_argument("--seeds", type=int, nargs="+", default=[101, 202, 303])
     parser.add_argument("--after", type=Path, help="Override the refitted Safety Value checkpoint path")
+    parser.add_argument("--before", type=Path, help="Optional compatible reference Value (same frozen behavior)")
     parser.add_argument("--output", type=Path, help="Optional JSON output path")
     args = parser.parse_args()
     p = Parameters.from_json(args.config)
@@ -120,9 +151,9 @@ def main():
     after = args.after or Path(p.where_to_save) / "final_safety_value.pth"
     if not after.is_file():
         parser.error(f"Run the Value refit first. Checkpoint missing at {after}")
-    by_seed = {seed: evaluate_seed(args.config, after, seed) for seed in args.seeds}
+    by_seed = {seed: evaluate_seed(args.config, after, seed, args.before) for seed in args.seeds}
     report = json.dumps(dict(
-        before=p.training_init_checkpoint + "_safety_value.pth",
+        before=str(args.before or p.training_init_checkpoint + "_safety_value.pth"),
         after=str(after),
         horizon_steps=max(1, round(p.safety_value_observed_floor_seconds / p.dt)),
         dt=p.dt, per_seed=by_seed, combined=summarize(list(by_seed.values())),

@@ -23,6 +23,27 @@ VALUE_HEADS = (("pair", slice(0, -2)), ("road", slice(-2, -1)), ("collision", sl
 UNDERESTIMATE_MARGIN = 0.05
 
 
+def geometry_labels(g, gap):
+    """Dimensionless sign gap; the physical boundary g=0 stays safe."""
+    return torch.where(g > 0, g + gap, g - gap).clamp(-1., 1.)
+
+
+def stratified_sequence_batches(normal, batch_size, generator):
+    """Keep whole trajectories and both sources; no replacement or dropped rows."""
+    if normal.ndim != 2 or not torch.equal(normal, normal[:, :1].expand_as(normal)):
+        raise ValueError('Sequence start-source must stay constant along a trajectory')
+    source = normal[:, 0].cpu().bool()
+    groups = [torch.where(source)[0], torch.where(~source)[0]]
+    n = source.numel()
+    if batch_size < 2 or n % batch_size:
+        raise ValueError('Mixed sequence batches require batch size >= 2 dividing environment count')
+    count = n // batch_size
+    if any(len(g) == 0 or len(g) % count for g in groups):
+        raise ValueError('Each source must divide equally across sequence batches')
+    shuffled = [g[torch.randperm(len(g), generator=generator)].chunk(count) for g in groups]
+    return [torch.cat((shuffled[0][i], shuffled[1][i])) for i in range(count)]
+
+
 @torch.no_grad()
 def positive_class_weights(target, valid, cap):
     """Rollout-level weights: scarce positive targets get at most `cap`."""
@@ -55,8 +76,13 @@ def balanced_value_loss(prediction, target, valid, positive_weights, underestima
     return torch.stack(losses).mean() if losses else prediction.sum() * 0.
 
 
-def grouped_value_mse(prediction, target, valid, positive_fraction):
-    """Average heads equally and reserve loss mass for positive targets."""
+def grouped_value_mse(prediction, target, valid, positive_fraction, *, normal=None,
+                      normal_fraction=.75):
+    """Average heads/signs, optionally reserve mass per start source within signs.
+
+    Missing sources/classes use present samples only. Source balancing changes
+    the fitting distribution; it is not an unbiased natural-risk estimator.
+    """
     losses = []
     for _, selection in VALUE_HEADS:
         mask = valid[..., selection]
@@ -65,11 +91,21 @@ def grouped_value_mse(prediction, target, valid, positive_fraction):
         y = target[..., selection][mask].detach()
         errors = (prediction[..., selection][mask] - y).square()
         positive = y > 0
+        source = (normal[..., None, None].expand_as(valid)[..., selection][mask]
+                  if normal is not None else None)
+        def class_mean(selected):
+            if source is None:
+                return errors[selected].mean()
+            ordinary, critical = selected & source, selected & ~source
+            if ordinary.any() and critical.any():
+                return (normal_fraction * errors[ordinary].mean()
+                        + (1 - normal_fraction) * errors[critical].mean())
+            return errors[selected].mean()  # Never fabricate absent samples.
         if positive.any() and (~positive).any():
-            losses.append(positive_fraction * errors[positive].mean()
-                          + (1 - positive_fraction) * errors[~positive].mean())
+            losses.append(positive_fraction * class_mean(positive)
+                          + (1 - positive_fraction) * class_mean(~positive))
         else:
-            losses.append(errors.mean())
+            losses.append(class_mean(torch.ones_like(positive)))
     return 0.5 * torch.stack(losses).mean() if losses else prediction[valid].sum()
 
 
@@ -251,26 +287,115 @@ def discounted_max_targets(current, following, next_value, done, gamma):
 
 
 class PairSafetyValue(nn.Module):
-    """Shared pair encoder + local masked mean; independent of vehicle count."""
+    """Shared pair encoder + masked pooling; independent of vehicle count."""
 
-    def __init__(self, observation_dim, width, opinion_context_dim=0):
+    def __init__(self, observation_dim, width, opinion_context_dim=0, *, compact=False,
+                 pooling='mean', recurrent=False, include_collision=True):
         super().__init__()
+        if pooling not in {'mean', 'attention'} or (pooling == 'attention' and not compact):
+            raise ValueError('Attention pooling requires compact Value; pooling must be mean or attention')
         edge_dim = NOD_PAIR_FEATURE_DIM + (opinion_context_dim+1 if opinion_context_dim else 0)
+        if compact:
+            from .compact_value import NODE_DIM, PAIR_DIM
+            edge_dim = PAIR_DIM
         self.edge = nn.Sequential(nn.Linear(edge_dim, width), nn.Tanh())
-        self.node = nn.Sequential(nn.Linear(observation_dim + 2, width), nn.Tanh())
+        self.node = nn.Sequential(nn.Linear(NODE_DIM if compact else observation_dim + 2, width), nn.Tanh())
         self.pair_head = nn.Sequential(nn.Linear(3 * width, width), nn.Tanh(), nn.Linear(width, 1))
-        self.local_head = nn.Sequential(nn.Linear(2 * width, width), nn.Tanh(), nn.Linear(width, 2))
+        self.include_collision = include_collision
+        self.local_head = nn.Sequential(nn.Linear(2 * width, width), nn.Tanh(),
+                                        nn.Linear(width, 2 if include_collision else 1))
+        # Construct after the common encoders/heads: the same isolated seed
+        # gives mean and attention variants identical common initial weights.
+        self.attention = None
+        if pooling == 'attention':
+            self.attention = nn.Sequential(nn.Linear(2 * width, min(32, width)), nn.Tanh(),
+                                           nn.Linear(min(32, width), 1))
+            # Start exactly at mean pooling, then learn neighbor selection.
+            nn.init.zeros_(self.attention[-1].weight)
+            nn.init.zeros_(self.attention[-1].bias)
+        self.gru = nn.GRUCell(2 * width, width) if recurrent else None
 
-    def forward(self, state):
-        edge = self.edge(state["pair"])
-        mask = state["mask"].unsqueeze(-1)
-        pooled = (edge * mask).sum(-2) / mask.sum(-2).clamp_min(1)
+    def aggregate_neighbors(self, node, edge, mask):
+        """Return pooled context and identity-aligned, inspectable weights.
+
+        Empty neighborhoods have zero context/weights, with finite gradients.
+        Masked neighbors never participate in softmax or its normalization.
+        """
+        if self.attention is None:
+            weights = mask.to(edge.dtype) / mask.sum(-1, keepdim=True).clamp_min(1)
+        else:
+            own = node.unsqueeze(-2).expand_as(edge)
+            logits = self.attention(torch.cat((own, edge), -1)).squeeze(-1)
+            logits = logits.masked_fill(~mask, torch.finfo(logits.dtype).min)
+            weights = logits.softmax(-1) * mask.to(logits.dtype)
+            weights = weights / weights.sum(-1, keepdim=True).clamp_min(1e-12)
+        return (edge * weights.unsqueeze(-1)).sum(-2), weights
+
+    def encode(self, state):
+        mask = state['mask']
+        # Keep old mean-mode computation/checkpoints unchanged. Attention mode
+        # also guards masked feature padding before running learned encoders.
+        pair = (torch.where(mask.unsqueeze(-1), state['pair'], 0.)
+                if self.attention is not None else state['pair'])
+        edge = self.edge(pair)
         node = self.node(state["node"])
-        context = torch.cat([node, pooled], -1)
+        if self.attention is None:
+            pooled = (edge * mask.unsqueeze(-1)).sum(-2) / mask.sum(-1, keepdim=True).clamp_min(1)
+        else:
+            pooled, _ = self.aggregate_neighbors(node, edge, mask)
+        return node, edge, pooled
+
+    def readout(self, node, edge, neighbor_context):
+        context = torch.cat([node, neighbor_context], -1)
         pair_value = self.pair_head(torch.cat([
             edge, context.unsqueeze(-2).expand(*edge.shape[:-1], context.shape[-1])
         ], -1)).squeeze(-1)
-        return torch.cat([pair_value, self.local_head(context)], -1)
+        local = self.local_head(context)
+        if not self.include_collision:
+            # Reserved tensor-layout slot, not a trained collision output.
+            local = torch.cat((local, torch.zeros_like(local)), -1)
+        return torch.cat([pair_value, local], -1)
+
+    def recurrent_sequence(self, node, pooled, reset):
+        if node.ndim != 4 or reset.shape != node.shape[:-1]:
+            raise ValueError('Recurrent Value needs complete [env,time,agent] sequences and reset masks')
+        hidden = node.new_zeros(node.shape[0], node.shape[2], node.shape[-1])
+        history = []
+        for t in range(node.shape[1]):
+            hidden = torch.where(reset[:, t].unsqueeze(-1), 0., hidden)
+            inputs = torch.cat((node[:, t], pooled[:, t]), -1)
+            hidden = self.gru(inputs.flatten(0, 1), hidden.flatten(0, 1)).reshape_as(hidden)
+            history.append(hidden)
+        return torch.stack(history, 1)
+
+    def forward(self, state):
+        node, edge, pooled = self.encode(state)
+        if self.gru is not None:
+            if 'recurrent_reset' not in state:
+                raise ValueError('Recurrent Value prediction requires a causal rollout sequence, not isolated frames')
+            pooled = self.recurrent_sequence(node, pooled, state['recurrent_reset'])
+        return self.readout(node, edge, pooled)
+
+    def transition_values(self, current, following, done):
+        """Successor GRU consumes h after its own current state, never h=0.
+
+        Successors are parallel one-step evaluations; their carries never feed
+        the root sequence. A terminal/respawn discards the previous life carry.
+        """
+        if self.gru is None:
+            return self(current), self(following)
+        node, edge, pooled = self.encode(current)
+        carry = self.recurrent_sequence(node, pooled, current['recurrent_reset'])
+        value = self.readout(node, edge, carry)
+        next_node, next_edge, next_pool = self.encode(following)
+        continuous = current['ego_gen'][..., 0] == following['ego_gen'][..., 0]
+        terminal = done.bool().reshape(*done.shape[:2], -1).any(-1)
+        continuous &= ~terminal.unsqueeze(-1)
+        incoming = torch.where(continuous.unsqueeze(-1), carry, 0.)
+        inputs = torch.cat((next_node, next_pool), -1)
+        successor = self.gru(inputs.reshape(-1, inputs.shape[-1]),
+                             incoming.reshape(-1, incoming.shape[-1])).reshape_as(incoming)
+        return value, self.readout(next_node, next_edge, successor)
 
 
 class SafetyStartBuffer:
@@ -285,23 +410,33 @@ class SafetyStartBuffer:
         from utilities.helper_scenario import InitialStateBuffer
         p = parameters
         self.lookback = p.safety_value_start_lookback
+        self.successful_interactions = p.safety_value_successful_interactions
+        self.ttc_limit = p.nod_ttc_limit
+        from .vehicle_geometry import geometry_options
+        self.resolution_distance = geometry_options(p)["length"] / 2
         count = (max(1, round(p.safety_value_num_envs * p.safety_value_challenging_fraction))
                  if p.safety_value_challenging_fraction else 0)
         self.normal_envs = max(1, p.safety_value_num_envs - count)
         self.active = torch.zeros(p.safety_value_num_envs, device=p.device, dtype=torch.bool)
         self.pools = {name: InitialStateBuffer(buffer=torch.zeros(
             p.safety_value_start_buffer_size, p.n_agents, 9, device=p.device))
-            for name in ("collision", "road")}
+            for name in (("collision", "road", "resolved") if self.successful_interactions
+                         else ("collision", "road"))}
         self.contract = dict(version=1, scenario=p.scenario_type, agents=p.n_agents,
                              dt=p.dt, lookback=self.lookback, capacity=p.safety_value_start_buffer_size,
                              scenario_probabilities=list(p.cpm_scenario_probabilities))
+        if self.successful_interactions:
+            self.contract.update(version=2, ttc_limit=self.ttc_limit,
+                                 resolution_distance=self.resolution_distance,
+                                 geometry=geometry_options(p),
+                                 success_window_steps=self.lookback)
 
     def sample(self, env_index):
         self.active[env_index] = False
         pools = [pool for pool in self.pools.values() if pool.valid_size]
         if env_index < self.normal_envs or not pools:
             return None
-        # Equal choice of populated danger types prevents one type crowding out the other.
+        # Equal choice of populated types includes successful avoidance when enabled.
         pool = pools[int(torch.randint(len(pools), ()))]
         self.active[env_index] = True
         return pool.get_random().clone()
@@ -341,7 +476,55 @@ class SafetyStartBuffer:
                 added += 1
             metrics[name + "_starts_added"] = float(added)
             metrics[name + "_start_buffer_size"] = float(self.pools[name].valid_size)
+        if self.successful_interactions:
+            added = self._mine_resolved(info, nxt, states, gen, ng, safe, finite, done)
+            metrics.update(resolved_starts_added=float(added),
+                           resolved_start_buffer_size=float(self.pools["resolved"].valid_size))
         return metrics
+
+    def _mine_resolved(self, info, nxt, states, gen, ng, safe, finite, done):
+        """Store safe starts of observed, resolved physical collision predictions.
+
+        This only selects reset states. It never creates positive risk labels.
+        Require a complete window, unchanged identities, no physical violation,
+        a resolved final quarter-second and increasing separation. Merely both
+        stopping while close does not count as successful avoidance.
+        """
+        ids = info["nod_neighbor_indices"].long()
+        conflict = info["nod_conflict_valid"].bool() & (info["nod_ttc"] < self.ttc_limit)
+        candidates = conflict & info["nod_edge_mask"].bool()
+        next_safe = (nxt["safety_margins"] <= 0).flatten(2).all(-1)
+        added, seen = 0, set()
+        for env, t, agent, slot in candidates.nonzero().tolist():
+            end = t + self.lookback
+            if end >= states.shape[1]:
+                continue  # Censored windows are not successful examples.
+            identity = gen[env, t]
+            episode = (env, *identity.reshape(-1).tolist())
+            other = int(ids[env, t, agent, slot])
+            if episode in seen or other < 0 or other >= states.shape[2] or other == agent:
+                continue
+            window = slice(t, end + 1)
+            if (not (gen[env, window] == identity).all()
+                    or not (ng[env, window] == identity).all()
+                    or done[env, window].any()
+                    or not (safe[env, window] & next_safe[env, window] & finite[env, window]).all()):
+                continue
+            same = ids[env, window, agent] == other
+            if not same.any(-1).all():
+                continue  # Neighbor rank changes are OK; missing identities are not.
+            pair_conflict = (same & conflict[env, window, agent]).any(-1)
+            tail = max(1, round(self.lookback / 8))  # Last 0.25 s for a 2 s window.
+            if pair_conflict[-tail:].any():
+                continue
+            separation = torch.linalg.vector_norm(
+                states[env, window, agent, :2] - states[env, window, other, :2], dim=-1)
+            if separation[-1] <= separation[0] + self.resolution_distance:
+                continue
+            self.pools["resolved"].add(states[env, t].detach())
+            seen.add(episode)
+            added += 1
+        return added
 
     def state_dict(self):
         return dict(contract=self.contract, pools={name: dict(
@@ -365,13 +548,17 @@ class SafetyValueManager:
         self.enabled = bool(getattr(parameters, "is_using_safety_value_shadow", False))
         self.parameters, self.observation_key = parameters, observation_key
         self.dgppo = parameters.safety_control_mode == "dgppo"
+        self.compact = parameters.safety_value_input_mode == 'compact_v1'
+        self.recurrent = parameters.safety_value_recurrent
+        self.independent_geometry = parameters.safety_value_label_mode == "independent_geometry"
         from .opinion import NODOpinionModel
         self.opinion_context_dim = (parameters.nod_hidden_dim + NODOpinionModel.risk_dim + 2
                                    if parameters.safety_value_opinion_context else 0)
         self.observed_floor_steps = (
             max(1, round(parameters.safety_value_observed_floor_seconds / parameters.dt))
             if parameters.safety_value_observed_floor_seconds else 0)
-        self.grouped_mse = parameters.safety_value_loss_mode == "grouped_mse"
+        self.stratified_mse = parameters.safety_value_loss_mode == "stratified_mse"
+        self.grouped_mse = parameters.safety_value_loss_mode in {"grouped_mse", "stratified_mse"}
         self.updates = self.rollouts = self.frames = 0
         self.sampler_state = {"seed": int(parameters.seed or 0) ^ 0x3856414C}
         self.start_buffer_state = None
@@ -419,6 +606,12 @@ class SafetyValueManager:
             if self.grouped_mse:
                 self.loss_contract.update(mode="grouped_mse", reduction="half_equal_head_group_mean",
                     positive_fraction=parameters.safety_value_positive_loss_fraction)
+            if self.stratified_mse:
+                count = max(1, round(parameters.safety_value_num_envs
+                                     * parameters.safety_value_challenging_fraction))
+                self.normal_fraction = max(1, parameters.safety_value_num_envs-count) / parameters.safety_value_num_envs
+                self.loss_contract.update(mode="stratified_mse", normal_fraction=self.normal_fraction,
+                    strata="head_then_target_sign_then_start_source", missing="present_strata_only")
             if self.observed_floor_steps:
                 self.loss_contract.update(
                     target_floor="discounted_positive_physical_successors",
@@ -518,6 +711,25 @@ class SafetyValueManager:
                     attention_rule="same_ppo_A_in_self_amplification_evidence_and_actor_context",
                 )
         self.model = self.target = self.optimizer = None
+        if self.compact:
+            from .compact_value import NODE_DIM, PAIR_DIM, HISTORY_SECONDS, LOOKAHEAD
+            self.contract.update(input_mode='compact_v1', observation_dim=NODE_DIM,
+                                 pair_dim=PAIR_DIM, history_seconds=HISTORY_SECONDS,
+                                 feature_lookahead=LOOKAHEAD,
+                                 intent='detached_normalized_TanhNormal_mode',
+                                 motion='visible_identity_contiguous_finite_difference',
+                                 features='body_route_motion_z_variance_v1')
+        if parameters.safety_value_pooling == 'attention':
+            self.contract['neighbor_pooling'] = dict(
+                version=1, mode='masked_additive_attention',
+                hidden_dim=min(32, parameters.safety_value_hidden_dim),
+                inputs='own_node_and_observable_pair_encoding', initialization='uniform',
+                pair_skip=True, empty_neighborhood='zero')
+        if self.recurrent:
+            self.contract['history'] = dict(version=1, type='own_value_gru',
+                width=parameters.safety_value_hidden_dim, input='own_node_and_pooled_neighbors',
+                reset='episode_or_ego_generation', bootstrap='current_carry_then_successor',
+                training='full_rollout_sequences_zero_at_reset')
         if self.opinion_context_dim:
             self.contract['opinion_context'] = dict(
                 version=1, dim=self.opinion_context_dim, availability=True,
@@ -546,6 +758,12 @@ class SafetyValueManager:
                 deceleration=parameters.control_max_deceleration,
                 steering_rate=parameters.control_max_steering_rate)
             self.barrier_contract["control_continuity_weight"] = parameters.control_continuity_weight
+        if self.independent_geometry:
+            self.contract.update(target='max_lambda_own_constraint', heads='pair_clearance,road',
+                                 label_gap=parameters.safety_value_label_gap,
+                                 label_transform='signed_gap_then_clip_minus1_plus1',
+                                 reserved_collision_slot='invalid_zero_no_trainable_head')
+            self.loss_contract['sequence_batches'] = 'exact_mixed_sources_no_replacement'
         self.last_load_info = "disabled" if not self.enabled else "fresh shadow Value"
         if parameters.is_using_action_envelope_training:
             self.barrier_contract['action_envelope'] = dict(
@@ -564,17 +782,41 @@ class SafetyValueManager:
             return
         with isolated_rng({"seed": int(parameters.seed or 0) ^ 0x38564E45}):
             self.model = PairSafetyValue(observation_dim, parameters.safety_value_hidden_dim,
-                                        self.opinion_context_dim).to(parameters.device)
+                                        self.opinion_context_dim, compact=self.compact,
+                                        pooling=parameters.safety_value_pooling,
+                                        recurrent=self.recurrent,
+                                        include_collision=not self.independent_geometry).to(parameters.device)
         self.target = None if self.dgppo else copy.deepcopy(self.model).requires_grad_(False).eval()
         self.optimizer = torch.optim.Adam(self.model.parameters(), lr=parameters.safety_value_lr)
         self.generator = torch.Generator(device="cpu").manual_seed(int(parameters.seed or 0) ^ 0x38564F50)
 
     def state(self, td):
         from .vehicle_geometry import geometry_options
-        return value_state(td, self.observation_key, self.parameters.safety_safe_distance,
+        state = value_state(td, self.observation_key, self.parameters.safety_safe_distance,
                            local_sensing_range=self.parameters.nod_sensing_range if self.dgppo else None,
                            geometry=geometry_options(self.parameters),
                            opinion_context_dim=self.opinion_context_dim)
+        if self.compact:
+            from .compact_value import compact_state
+            state = compact_state(td, state, self.parameters)
+        if self.recurrent and len(td.batch_size) == 2:
+            generation = state['ego_gen'][..., 0]
+            reset = torch.ones_like(generation, dtype=torch.bool)
+            reset[:, 1:] = generation[:, 1:] != generation[:, :-1]
+            done = td.get(('next', 'done'), default=None)
+            if done is not None:
+                terminal = done.bool().reshape(*td.batch_size, -1).any(-1)
+                reset[:, 1:] |= terminal[:, :-1, None]
+            state['recurrent_reset'] = reset
+        if self.independent_geometry:
+            state['physical_g'] = state['g'].clone()
+            state['g'] = geometry_labels(state['g'], self.parameters.safety_value_label_gap)
+            state['valid'] = state['valid'].clone()
+            state['valid'][..., -1] = False
+        return state
+
+    def transition_values(self, current, following, done):
+        return self.model.transition_values(current, following, done)
 
     @torch.no_grad()
     def predict(self, td):
@@ -588,16 +830,38 @@ class SafetyValueManager:
         done = td.get(("next", "done"))
         gamma = self.parameters.safety_value_gamma
         floor_metrics = {}
+        if self.independent_geometry:
+            # Include terminal successor contacts before respawn, not only roots.
+            raw = following['physical_g']
+            contacts = raw[..., -1] > 0
+            n = raw.shape[-1] - 2
+            others = ~torch.eye(n, device=raw.device, dtype=torch.bool)
+            covered = ((raw[..., :-2] > 0) & others).any(-1) | (raw[..., -2] > 0)
+            visible = ((raw[..., :-2] > 0) & following['valid'][..., :-2]).any(-1) | (raw[..., -2] > 0)
+            floor_metrics.update(collision_head_enabled=0.,
+                                physical_contact_count=float(contacts.sum()),
+                                physical_contact_geometry_uncovered_count=float((contacts & ~covered).sum()),
+                                physical_contact_unobservable_count=float((contacts & covered & ~visible).sum()))
+        window_observed = window_valid = None
         with torch.no_grad():
-            before = self.model(current)
-            next_value = (self.model if self.dgppo else self.target)(following)
+            if self.recurrent:
+                before, next_value = self.transition_values(current, following, done)
+            else:
+                before = self.model(current)
+                next_value = (self.model if self.dgppo else self.target)(following)
             if self.dgppo:
                 from .dgppo import dgppo_targets
                 y, valid, observed, steps = dgppo_targets(
-                    current, following, next_value, done, gamma, self.parameters.dgppo_lambda)
+                    current, following, next_value, done, gamma, self.parameters.dgppo_lambda,
+                    independent=self.independent_geometry)
                 if self.observed_floor_steps:
-                    floor, _ = observed_risk_window(
+                    floor, window_steps = observed_risk_window(
                         current, following, valid, done, gamma, self.observed_floor_steps)
+                    window_observed = torch.maximum(current["g"], floor)
+                    # A positive observation is conclusive within this horizon;
+                    # an incomplete all-safe window is not a negative example.
+                    window_valid = valid & ((window_observed > 0)
+                                            | (window_steps >= self.observed_floor_steps))
                     raised = (floor > 0) & (floor > y)
                     for name, selection in VALUE_HEADS:
                         floor_metrics[name + "_floor_raised_count"] = float(raised[..., selection].sum())
@@ -615,18 +879,29 @@ class SafetyValueManager:
         # All reported errors use pre-fit predictions. Observed suffix max is
         # a finite-window diagnostic, not ground truth for the infinite future.
         metrics.update(value_head_metrics(before, y, observed, current["g"], valid))
+        if window_observed is not None:
+            metrics["window_seconds"] = self.observed_floor_steps * self.parameters.dt
+            metrics.update({"window_" + k: v for k, v in value_head_metrics(
+                before, y, window_observed, current["g"], window_valid).items()})
         # Ordinary lanes never use stored starts, including after auto-reset.
         # These are pre-fit training diagnostics, not a held-out test set.
         normal = td.get("safety_normal_env", default=None)
+        if self.stratified_mse and normal is None:
+            raise ValueError("Stratified Value loss requires independent sampler start-source masks")
         if normal is not None:
             for name, selection in (("normal", normal), ("challenge", ~normal)):
                 group_valid = valid & selection[..., None, None]
                 metrics.update({name + "_" + k: v for k, v in value_head_metrics(
                     before, y, observed, current["g"], group_valid).items()})
+                if window_observed is not None:
+                    metrics.update({name + "_window_" + k: v for k, v in value_head_metrics(
+                        before, y, window_observed, current["g"],
+                        window_valid & selection[..., None, None]).items()})
         positive_weights = positive_class_weights(y, valid, self.parameters.safety_value_positive_weight_cap)
         balanced = self.parameters.safety_value_loss_mode == "balanced"
         metrics["balanced_loss"] = float(balanced)
         metrics["grouped_mse"] = float(self.grouped_mse)
+        metrics["stratified_mse"] = float(self.stratified_mse)
         if self.dgppo:
             metrics["dgppo_target"] = 1.
         for (name, _), weight in zip(VALUE_HEADS, positive_weights):
@@ -637,20 +912,42 @@ class SafetyValueManager:
                            prefit_target_mae=float((before[valid] - y[valid]).abs().mean()),
                            observed_steps_mean=float(steps[valid].mean()),
                            next_value_delta_abs=float((next_value - before)[valid].abs().mean()))
-        batch = {k: v.flatten(0, 1) for k, v in current.items()}
-        target, masks = y.flatten(0, 1), valid.flatten(0, 1)
+        if self.recurrent:
+            # Shuffle whole environments, retaining every temporal dependency.
+            # 512 nominal frames / 128 steps = four full trajectories per batch.
+            batch, target, masks = current, y, valid
+            batch_size = max(1, self.parameters.safety_value_minibatch_size // td.shape[1])
+        else:
+            batch = {k: v.flatten(0, 1) for k, v in current.items()}
+            target, masks = y.flatten(0, 1), valid.flatten(0, 1)
+            batch_size = self.parameters.safety_value_minibatch_size
+        metrics['recurrent_sequence_training'] = float(self.recurrent)
         losses = []
         for _ in range(self.parameters.safety_value_num_epochs):
-            order = torch.randperm(target.shape[0], generator=self.generator)
-            for ids in order.split(self.parameters.safety_value_minibatch_size):
+            if self.independent_geometry:
+                batches = stratified_sequence_batches(normal, batch_size, self.generator)
+            else:
+                order = torch.randperm(target.shape[0], generator=self.generator)
+                batches = order.split(batch_size)
+            for ids in batches:
                 ids = ids.to(target.device)
                 mask = masks[ids]
                 if not mask.any():
                     continue
                 pred = self.model({k: v[ids] for k, v in batch.items()})
                 if self.grouped_mse:
-                    loss = grouped_value_mse(pred, target[ids], mask,
-                                             self.parameters.safety_value_positive_loss_fraction)
+                    selected_normal = (normal[ids] if self.recurrent else normal.flatten(0, 1)[ids]) if self.stratified_mse else None
+                    if self.recurrent:
+                        pred = pred.flatten(0, 1)
+                        selected_target, mask = target[ids].flatten(0, 1), mask.flatten(0, 1)
+                        if selected_normal is not None:
+                            selected_normal = selected_normal.flatten(0, 1)
+                    else:
+                        selected_target = target[ids]
+                    loss = grouped_value_mse(pred, selected_target, mask,
+                        self.parameters.safety_value_positive_loss_fraction,
+                        normal=selected_normal,
+                        normal_fraction=self.normal_fraction if self.stratified_mse else .75)
                 elif self.dgppo:
                     loss = 0.5 * F.mse_loss(pred[mask], target[ids][mask])
                 else:
@@ -665,6 +962,12 @@ class SafetyValueManager:
                 losses.append(float(loss.detach()))
         self.optimizer.zero_grad(set_to_none=True)
         with torch.no_grad():
+            if self.stratified_mse:
+                after = self.model(current)
+                for name, selection in (("normal", normal), ("challenge", ~normal)):
+                    metrics.update({"postfit_" + name + "_" + k: v
+                        for k, v in value_head_metrics(after, y, observed, current['g'],
+                            valid & selection[..., None, None]).items()})
             for dest, src in zip(self.target.parameters() if self.target is not None else [], self.model.parameters()):
                 dest.lerp_(src, self.parameters.safety_value_target_tau)
         self.rollouts += 1
@@ -786,9 +1089,12 @@ class DeterministicSafetySampler:
             self.nod.reset_online_state()
             start = time.monotonic()
             rollout = self.env.rollout(self.steps, self.policy, break_when_any_done=False)
-            if self.manager.opinion_context_dim:
+            if self.manager.opinion_context_dim or self.manager.compact:
                 from .value_context import prepare_value_successors
                 prepare_value_successors(rollout, self.policy)
+                if self.manager.compact:
+                    from .compact_value import prepare_compact_intents
+                    prepare_compact_intents(rollout, self.policy)
             self.last_metrics = {}
             if self.starts is not None:
                 normal = (torch.arange(rollout.shape[0], device=rollout.device)

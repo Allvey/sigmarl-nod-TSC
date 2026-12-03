@@ -3197,6 +3197,12 @@ class ScenarioRoadTraffic(BaseScenario):
             # Full physical pair labels are evaluation targets only, never Actor
             # inputs. Snapshot before done()/respawn can clear contact flags.
             info['testing_pair_contact'] = self.collisions.with_agents[:, agent_index].clone()
+        if self.parameters.safety_value_input_mode == 'compact_v1':
+            from utilities.nod_marl.compact_value import scenario_features
+            node, motion = scenario_features(self)
+            info['compact_node_base'] = node[:, agent_index].clone()
+            info['compact_pair_motion'] = motion[:, agent_index].clone()
+            info['compact_pair_contact'] = self.collisions.with_agents[:, agent_index].clone()
         if self.parameters.control_rate_limits:
             control_state = agent.dynamics.control_state()
             # Ignore discontinuities introduced by respawns, and do not damp
