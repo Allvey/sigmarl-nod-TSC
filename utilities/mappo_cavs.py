@@ -594,7 +594,8 @@ def mappo_cavs(parameters: Parameters):
         local_nod = nod_manager.enabled and parameters.nod_observation_mode == 'local_kinematics'
         auxiliary_only = parameters.nod_training_mode == 'auxiliary_only'
         value_only = parameters.nod_training_mode == 'value_only'
-        required_suffixes = ('policy', 'critic') + (() if auxiliary_only else ('safety_value',)) + (
+        required_suffixes = ('policy', 'critic') + (() if auxiliary_only or parameters.safety_value_fresh_init
+                                                 else ('safety_value',)) + (
             ('nod',) if nod_manager.enabled and not control_nod_path
             and (not local_nod or parameters.nod_freeze_training) else ())
         for suffix in required_suffixes:
@@ -617,7 +618,19 @@ def mappo_cavs(parameters: Parameters):
         safety_manager.load_if_available(prefix + '_safety_critic.pth', load_optimizer=True)
         finetune = parameters.safety_training_mode == 'finetune'
         value_path = prefix + '_safety_value.pth'
-        if auxiliary_only and not os.path.isfile(value_path):
+        if parameters.safety_value_fresh_init:
+            with open(prefix + '_data.json', encoding='utf-8') as handle:
+                source_parameters = json.load(handle)['parameters']
+            if source_parameters.get('is_using_safety_value_shadow', True):
+                raise ValueError('Fresh Value initialization requires a policy/NOD-only source stage')
+            for key in ('n_agents', 'reward_profile', 'road_safety_geometry', 'safety_boundary_margin',
+                        'safety_road_scale', 'vehicle_risk_geometry', 'vehicle_circle_count',
+                        'vehicle_clearance_buffer'):
+                if source_parameters.get(key) != getattr(parameters, key):
+                    raise ValueError(f'Policy-only source differs from control configuration: {key}')
+            print('[INFO] Fresh Safety Value; Actor/critic/messages frozen for '
+                  f'{parameters.safety_barrier_warmup_batches} Value fitting batches')
+        elif auxiliary_only and not os.path.isfile(value_path):
             print('[INFO] Auxiliary-only: fresh Safety Value; base Actor/Critic/messages fixed')
         elif not safety_value_manager.load_if_available(
                 value_path, load_optimizer=not (finetune or value_only), continue_sampler=value_only):
@@ -969,7 +982,7 @@ def mappo_cavs(parameters: Parameters):
     aligned_best_score = -math.inf
     try:
         for tensordict_data in collector:
-            if parameters.safety_value_opinion_context:
+            if safety_value_manager.enabled and parameters.safety_value_opinion_context:
                 from utilities.nod_marl.value_context import prepare_value_successors
                 prepare_value_successors(tensordict_data, policy)
             # Snapshot the same pre-PPO policy on an isolated deterministic rollout.
@@ -1042,8 +1055,9 @@ def mappo_cavs(parameters: Parameters):
                     scored_states = dict(
                         policy=policy.state_dict(), critic=critic.state_dict(),
                         nod=checkpoint_nod_manager.checkpoint_state(),
-                        safety_value=safety_value_manager.checkpoint_state(),
                     )
+                    if safety_value_manager.enabled:
+                        scored_states['safety_value'] = safety_value_manager.checkpoint_state()
                     if safety_manager.enabled:
                         scored_states['safety_critic'] = safety_manager.checkpoint_state()
                     if deadlock_manager.enabled:
@@ -1664,9 +1678,10 @@ def mappo_cavs(parameters: Parameters):
                     reward_source='last_rollout_before_final_optimization_not_final_model_score',
                     completed_iterations=len(episode_reward_mean_list),
                     initialization=parameters.training_init_checkpoint,
-                    bundle='final_policy_critic_nod_safety_value',
+                    bundle=('final_policy_critic_nod_safety_value' if safety_value_manager.enabled
+                            else 'final_policy_critic_nod'),
                     road_geometry=parameters.road_safety_geometry,
-                    value_context='causal_opinion_history',
+                    value_context='causal_opinion_history' if safety_value_manager.enabled else 'disabled',
                 )
             with open(parameters.where_to_save + 'final_data.json', 'w') as handle:
                 json.dump(save_data.to_dict(), handle, indent=4)

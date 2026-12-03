@@ -2,10 +2,18 @@
 
 ## New policy-rollout Safety candidate
 
-The isolated 250+70 from-scratch branch uses 8 vehicles, physical pavement
-boundaries, causal NOD history/opinion-conditioned Value and ramped safety PPO.
-It has not replaced the fixed benchmark checkpoints. Commands and outputs are in
-[the policy-rollout training guide](docs/current/POLICY_ROLLOUT_SAFETY_FROM_SCRATCH.md).
+The task-only baseline (`policy_rollout_safety/00_ppo.json`) completed 250 iterations
+with the original CBF reward and reference-lane boundaries, reaching reward3.00.
+Its output is `checkpoints/ppo_cbf_legacy_4cars/seed5080868027432654403/`.
+
+The current continuation uses `01_auxiliary.json` for 30 iterations of NOD and
+causal opinion-conditioned Safety Value learning with Actor/Critic/messages frozen.
+Then `02_control.json` inherits the complete auxiliary final bundle for 70 iterations:
+10 Value-only warmup iterations and 60 control iterations with ramped safety PPO.
+Outputs use `checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403/`.
+`01_joint.json` is an unused from-scratch alternative, not a prerequisite.
+The fixed benchmark selection is unchanged. Commands are in
+[the training guide](docs/current/POLICY_ROLLOUT_SAFETY_FROM_SCRATCH.md).
 
 ## Current evaluation selection
 

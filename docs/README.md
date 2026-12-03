@@ -6,9 +6,9 @@ method, reusable repository details, or an earlier experiment.
 ## Current method
 
 - [POLICY_ROLLOUT_SAFETY_FROM_SCRATCH.md](current/POLICY_ROLLOUT_SAFETY_FROM_SCRATCH.md):
-  isolated 250+70 from-scratch branch, physical pavement union for road risk/contact/reward,
-  causal opinion/history-conditioned Safety Value on deterministic policy trajectories,
-  and gradually enabled opinion alpha and PPO safety guidance.
+  original 4-vehicle task-only CBF PPO, followed by 30 auxiliary and 70 control iterations;
+  frozen-policy NOD/Value learning, inherited causal opinion/history-conditioned Safety Value,
+  and gradually enabled opinion alpha and PPO safety guidance, with legacy task-road semantics.
 
 - [ACTION_ENVELOPE_SHADOW_CONTROL.md](current/ACTION_ENVELOPE_SHADOW_CONTROL.md):
   simplified control experiment using CBF task rewards and sampled-action geometry;

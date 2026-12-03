@@ -864,6 +864,7 @@ class Parameters:
         is_using_safety_value_shadow: bool = False,
         safety_value_hidden_dim: int = 64,
         safety_value_opinion_context: bool = False,
+        safety_value_fresh_init: bool = False,
         safety_value_lr: float = 3e-4,
         safety_value_gamma: float = 0.99,
         safety_value_target_tau: float = 0.05,
@@ -1159,6 +1160,13 @@ class Parameters:
         self.road_safety_geometry = road_safety_geometry
         self.safety_road_scale = safety_road_scale
         self.safety_value_opinion_context = safety_value_opinion_context
+        if safety_value_fresh_init and not (
+                safety_value_opinion_context and is_using_safety_value_shadow
+                and safety_training_mode == 'finetune' and training_init_checkpoint
+                and nod_freeze_training and safety_barrier_warmup_batches >= 1):
+            raise ValueError('Fresh Safety Value initialization requires a pinned frozen-NOD '
+                             'fine-tune with a positive Value-only warmup')
+        self.safety_value_fresh_init = safety_value_fresh_init
         self.dgppo_opinion_ramp = dgppo_opinion_ramp
         self.is_using_safety_value_shadow = is_using_safety_value_shadow
         self.safety_value_hidden_dim = safety_value_hidden_dim

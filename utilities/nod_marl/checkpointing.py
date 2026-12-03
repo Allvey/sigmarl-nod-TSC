@@ -32,7 +32,10 @@ def write_scored_checkpoint(directory, prefix, snapshot, data):
     evaluation can select them without confusing the root's best checkpoint.
     This function never queries live modules after their optimizer updates.
     """
-    if not {"policy", "critic", "nod", "safety_value"}.issubset(snapshot):
+    required = {"policy", "critic", "nod"}
+    if data.get('parameters', {}).get('is_using_safety_value_shadow', True):
+        required.add('safety_value')
+    if not required.issubset(snapshot):
         raise ValueError("Scored checkpoint requires policy, critic, NOD and Safety Value")
     if Path(prefix).name != prefix or not prefix:
         raise ValueError("Checkpoint prefix must be a filename component")

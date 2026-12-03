@@ -20,29 +20,63 @@ from test_safety_value import physical_td
 CONFIG = 'configs/current/policy_rollout_safety/'
 
 
+def test_task_only_restores_original_cbf_training_configuration():
+    original = Parameters.from_json('configs/current/ppo_cbf_vehicle.json')
+    task = Parameters.from_json(CONFIG+'00_ppo.json')
+    # Compare resolved defaults too: a disabled-module default must not silently
+    # change task rewards, observations, termination, PPO or initialization.
+    assert {key for key, value in task.to_dict().items()
+            if value != original.to_dict()[key]} == {'where_to_save'}
+    assert task.where_to_save != original.where_to_save
+    assert task.road_safety_geometry == 'legacy'
+    assert not task.is_using_nod_opinion and not task.is_using_nod_actor
+    assert not task.is_using_safety_value_shadow and not task.is_using_safety_constraint
+
+
 def test_two_stages_and_compatible_value_contracts(tmp_path):
-    a = Parameters.from_json(CONFIG+'01_joint.json')
+    a = Parameters.from_json(CONFIG+'01_auxiliary.json')
     b = Parameters.from_json(CONFIG+'02_control.json')
-    assert a.n_agents == b.n_agents == 8
+    assert a.n_agents == b.n_agents == 4
     assert a.seed == b.seed == 5080868027432654403
-    assert a.n_iters == 250 and b.n_iters == 70
-    assert a.training_init_checkpoint is None and not a.is_load_model
+    assert a.n_iters == 30 and b.n_iters == 70
+    task = Parameters.from_json(CONFIG+'00_ppo.json')
+    assert a.training_init_checkpoint == task.where_to_save+'reward3.00'
+    assert not a.is_load_model
     assert b.training_init_checkpoint == a.where_to_save+'final'
     assert not a.nod_freeze_training and b.nod_freeze_training
     assert not a.is_using_safety_constraint and b.is_using_safety_constraint
+    assert a.is_using_safety_value_shadow and b.is_using_safety_value_shadow
+    assert a.nod_training_mode == 'auxiliary_only'
+    assert b.nod_training_mode == 'joint' and not b.safety_value_fresh_init
+    assert a.safety_control_mode == b.safety_control_mode == 'dgppo'
+    assert b.safety_barrier_warmup_batches == 10
     assert not a.is_using_action_envelope_training and not b.is_using_action_envelope_training
     assert b.dgppo_opinion_ramp and b.dgppo_alpha_span == 2
-    assert a.road_safety_geometry == b.road_safety_geometry == 'physical'
+    assert a.road_safety_geometry == b.road_safety_geometry == 'legacy'
+    for p in (a, b):
+        for key in ('scenario_name', 'scenario_type', 'cpm_scenario_probabilities',
+                    'n_agents', 'dt', 'seed', 'reward_profile', 'road_safety_geometry',
+                    'vehicle_circle_count', 'vehicle_clearance_buffer', 'cbf_reward_alpha',
+                    'cbf_reward_normalizer', 'cbf_reward_lookahead', 'cbf_reward_vehicle_weight',
+                    'control_rate_limits', 'control_continuity_weight',
+                    'is_observe_distance_to_boundaries', 'is_observe_distance_to_center_line',
+                    'frames_per_batch', 'max_steps', 'gamma', 'lmbda', 'clip_epsilon'):
+            assert getattr(p, key) == getattr(task, key), key
     for p in (a, b):
         assert Parameters.from_dict(p.to_dict()).to_dict() == p.to_dict()
     va, vb = [SafetyValueManager(p, 4, ('agents', 'observation')) for p in (a, b)]
-    assert va.contract == vb.contract
-    old = copy.deepcopy(a); old.safety_value_opinion_context = False
-    assert SafetyValueManager(old, 4, ('agents', 'observation')).contract != va.contract
+    assert va.contract == vb.contract and va.loss_contract == vb.loss_contract
+    assert va.observed_floor_steps == vb.observed_floor_steps == 10
+    from utilities.nod_marl.finetune import actor_warmup_frozen
+    for count in (0, 10, 100):
+        va.barrier_fit_batches = count
+        assert actor_warmup_frozen(a, va)
+    old = copy.deepcopy(b); old.safety_value_opinion_context = False
+    assert SafetyValueManager(old, 4, ('agents', 'observation')).contract != vb.contract
     from utilities.nod_marl.dgppo import safety_ramp
-    vb.barrier_fit_batches = 0
+    vb.barrier_fit_batches = 10
     assert safety_ramp(vb) == pytest.approx(.1)
-    vb.barrier_fit_batches = 9
+    vb.barrier_fit_batches = 19
     assert safety_ramp(vb) == 1.
     checkpoint = tmp_path/'value.pth'
     torch.save(vb.checkpoint_state(), checkpoint)
@@ -67,7 +101,7 @@ def test_curb_clearance_collision_and_island_share_geometry():
 
 
 def test_value_context_is_identity_aligned_detached_and_does_not_change_physics():
-    p = Parameters.from_json(CONFIG+'01_joint.json')
+    p = Parameters.from_json(CONFIG+'02_control.json')
     manager = SafetyValueManager(p, 4, ('agents', 'observation'))
     td = physical_td()
     info = td['agents', 'info']
@@ -102,6 +136,15 @@ def make_native():
     from torchrl.envs.libs.vmas import VmasEnv
     from scenarios.road_traffic import ScenarioRoadTraffic
     p = Parameters.from_json(CONFIG+'01_joint.json')
+    # Keep exercising the optional physical-road implementation independently
+    # of the production branch, which now restores legacy task-road semantics.
+    p.road_safety_geometry = 'physical'
+    p.safety_boundary_margin = .005
+    p.safety_road_scale = .05
+    p.is_using_safety_value_shadow = True
+    p.safety_control_mode = 'dgppo'
+    p.safety_value_loss_mode = 'grouped_mse'
+    p.safety_value_observed_floor_seconds = .5
     p.n_agents = 3; p.safety_value_num_envs = 2; p.safety_value_rollout_steps = 4
     scenario = ScenarioRoadTraffic(); scenario.parameters = p
     nod = NODOpinionManager(p); scenario.nod_manager = nod
@@ -164,14 +207,14 @@ def test_native_successor_cache_and_private_sampler_preserve_collection_state():
 
 
 def test_final_bundle_can_initialize_the_second_stage(tmp_path, monkeypatch):
-    """One tiny optimizer batch per stage; no production checkpoint is touched."""
+    """Tiny base -> auxiliary -> control run; production checkpoints untouched."""
     from utilities.mappo_cavs import mappo_cavs
     monkeypatch.setenv('WANDB_MODE', 'disabled')
     import utilities.mappo_cavs as runtime
     monkeypatch.setattr(runtime, 'wandb', None)
     threads = torch.get_num_threads(); torch.set_num_threads(1)
     try:
-        for stage in ('01_joint', '02_control'):
+        for stage in ('00_ppo', '01_auxiliary', '02_control'):
             p = Parameters.from_json(CONFIG+stage+'.json')
             p.n_agents = 2; p.n_iters = 1; p.num_epochs = 1
             p.frames_per_batch = 8; p.minibatch_size = 4
@@ -181,20 +224,44 @@ def test_final_bundle_can_initialize_the_second_stage(tmp_path, monkeypatch):
             p.safety_value_num_envs = 2; p.safety_value_rollout_steps = 4
             p.safety_value_num_epochs = 1; p.safety_value_minibatch_size = 4
             p.where_to_save = str(tmp_path/stage)+'/'
-            if stage == '02_control':
-                p.training_init_checkpoint = str(tmp_path/'01_joint/final')
+            if stage == '01_auxiliary':
+                p.training_init_checkpoint = str(tmp_path/'00_ppo/final')
+            elif stage == '02_control':
+                p.training_init_checkpoint = str(tmp_path/'01_auxiliary/final')
+                p.safety_barrier_warmup_batches = 1
+                p.n_iters = 2; p.total_frames = 16
             env, _, _, _ = mappo_cavs(p)
             env.close()
+            if stage == '00_ppo':
+                assert not list((tmp_path/stage).glob('*_nod.pth'))
+                assert not list((tmp_path/stage).glob('*_safety_value.pth'))
+                continue
             data = json.loads((tmp_path/stage/'final_data.json').read_text())
             assert data['checkpoint_selection']['weights_timing'] == 'after_final_optimization'
             assert data['parameters']['safety_value_opinion_context']
-            for kind in ('policy', 'critic', 'nod', 'safety_value'):
+            for kind in ('policy', 'critic', 'nod'):
                 assert (tmp_path/stage/f'final_{kind}.pth').is_file()
-        before = torch.load(tmp_path/'01_joint/final_nod.pth')['model']
+            value_path = tmp_path/stage/'final_safety_value.pth'
+            assert value_path.is_file()
+            if stage == '01_auxiliary':
+                metrics = data['safety_value_metrics_list'][0]
+                assert metrics['barrier_enabled'] == 0.
+                assert metrics['auxiliary_only_actor_frozen'] == 1.
+                assert metrics['actor_updates'] == 0.
+                assert 'sampling_seconds' in metrics and 'training_loss' in metrics
+                source = torch.load(tmp_path/'00_ppo/final_critic.pth')
+                fixed = torch.load(tmp_path/stage/'final_critic.pth')
+                for key in source:
+                    torch.testing.assert_close(source[key], fixed[key], atol=0, rtol=0)
+        before = torch.load(tmp_path/'01_auxiliary/final_nod.pth')['model']
         after = torch.load(tmp_path/'02_control/final_nod.pth')['model']
         for key in before:
             torch.testing.assert_close(before[key], after[key], atol=0, rtol=0)
-        metrics = data['safety_value_metrics_list'][0]
+        warmup = data['safety_value_metrics_list'][0]
+        assert warmup['finetune_actor_frozen'] == 1.
+        assert warmup['barrier_ready'] == warmup['actor_updates'] == 0.
+        metrics = data['safety_value_metrics_list'][1]
+        assert metrics['finetune_actor_frozen'] == 0.
         # A clear tiny rollout need not violate a constraint; the training
         # mechanism must nevertheless be enabled with the intended ramp.
         assert metrics['barrier_ready'] == metrics['barrier_enabled'] == 1.
