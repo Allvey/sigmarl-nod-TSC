@@ -1,4 +1,4 @@
-"""Compact, causal policy-Value inputs. No neighbor route or action is used.
+"""Compact, causal policy-Value inputs, with no private neighbor route or action.
 
 All dimensional features are normalized here, before entering the network.
 The short geometric forecast is a feature, not a safety certificate or target.
@@ -9,6 +9,7 @@ import torch
 
 
 NODE_DIM, PAIR_DIM = 13, 16
+SIGMARL_NODE_DIM, SIGMARL_PAIR_DIM = 10, 11
 HISTORY_SECONDS, LOOKAHEAD = .5, 2.
 
 
@@ -136,6 +137,9 @@ def scenario_features(scenario):
                       (curvature*length).unsqueeze(-1),
                       (left/length).unsqueeze(-1), (right/length).unsqueeze(-1),
                       contact.to(pos.dtype).unsqueeze(-1)), -1).clamp(-5, 5)
+    if getattr(p, 'safety_value_map_route_features', False):
+        from .map_route_value import route_pair_features
+        scenario._compact_value_map_features = route_pair_features(scenario, pos, vel, yaw)
     scenario._compact_value_feature_motion = motion
     scenario._compact_value_features = (node, motion)
     return node, motion
@@ -213,5 +217,7 @@ def compact_state(td, state, parameters):
                       (minimum/length).unsqueeze(-1), (when/LOOKAHEAD).unsqueeze(-1),
                       info.get('compact_pair_contact').to(pos.dtype).unsqueeze(-1),
                       motion[..., 2:3], z.unsqueeze(-1), uncertainty.unsqueeze(-1)), -1)
+    if getattr(parameters, 'safety_value_map_route_features', False):
+        pair = torch.cat((pair, info.get('compact_pair_map_routes').detach()), -1)
     state['pair'] = torch.where(state['mask'].unsqueeze(-1), pair.clamp(-5, 5), 0.)
     return state

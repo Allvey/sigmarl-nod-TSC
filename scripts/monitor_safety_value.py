@@ -14,6 +14,24 @@ PANELS = (
     ("safety_value/normal_window_collision_observed_safe_positive_rate", "Contact: safe-window positive fraction\n↓ Usually lower; assess with recall"),
 )
 
+PAIR_WINDOW_PANELS = (
+    (PANELS[0][0], "Pair Value training loss\n↓ Lower is better"),
+    (PANELS[1][0], "Pair pre-update MAE\n↓ Lower is better"),
+    ("safety_value/normal_pair_early_warning_recall", "Ordinary starts: early-warning recall\n↑ Higher is better"),
+    ("safety_value/challenge_pair_early_warning_recall", "Critical starts: early-warning recall\n↑ Higher is better"),
+    ("safety_value/normal_pair_observed_safe_positive_rate", "Ordinary starts: safe-window alarm fraction\n↓ Assess with recall"),
+    ("safety_value/pair_current_unsafe_recall", "Already unsafe: recall\n↑ Higher is better"),
+)
+
+PAIR_FUTURE_PANELS = (
+    PAIR_WINDOW_PANELS[0],
+    ('safety_value/pair_future_mae_m', 'Future clearance MAE [m]\n↓ Lower is better'),
+    ('safety_value/pair_persistence_mae_m', 'Current-clearance baseline MAE [m]\nModel MAE should be lower'),
+    ('safety_value/pair_early_warning_recall', 'Future-entry recall\n↑ Higher is better'),
+    ('safety_value/pair_target_positive_recall', 'Future-unsafe recall\n↑ Higher is better'),
+    ('safety_value/pair_observed_safe_positive_rate', 'Future-safe alarm fraction\n↓ Assess with recall'),
+)
+
 
 def read_metrics(path):
     if not path.exists():
@@ -49,17 +67,46 @@ def main():
     while True:
         rows = read_metrics(path)
         panels = PANELS
-        if rows and rows[-1].get('safety_value/collision_head_enabled') == 0:
+        pair_seconds = rows[-1].get("safety_value/pair_window_seconds") if rows else None
+        future_seconds = rows[-1].get('safety_value/pair_future_seconds') if rows else None
+        entry_seconds = rows[-1].get('safety_value/pair_entry_seconds') if rows else None
+        peak_seconds = rows[-1].get('safety_value/pair_peak_seconds') if rows else None
+        if peak_seconds is not None:
+            panels = (PAIR_FUTURE_PANELS[0],
+                      ('safety_value/pair_future_mae_m', 'Peak clearance MAE [m]\n↓ Lower is better'),
+                      PAIR_FUTURE_PANELS[2], PAIR_FUTURE_PANELS[3],
+                      ('safety_value/pair_peak_fit_conflict_fraction', 'Conflict-related training fraction\nTarget 0.75'),
+                      PAIR_FUTURE_PANELS[-1])
+        elif entry_seconds is not None:
+            panels = (*PAIR_FUTURE_PANELS[:4],
+                      ('safety_value/pair_entry_paired_events', 'Paired first-entry events [count]'),
+                      PAIR_FUTURE_PANELS[-1])
+        elif future_seconds is not None:
+            panels = PAIR_FUTURE_PANELS
+            if 'safety_value/pair_event_fit_early_fraction' in rows[-1]:
+                panels = (*panels[:4],
+                          ('safety_value/pair_event_fit_early_fraction', 'Pre-warning labels: training fraction'),
+                          panels[-1])
+        elif pair_seconds is not None:
+            panels = PAIR_WINDOW_PANELS
+        elif rows and rows[-1].get('safety_value/collision_head_enabled') == 0:
             panels = tuple((key.replace('_collision_', '_road_'),
                             title.replace('Contact', 'Road')) for key, title in PANELS)
         for ax, (key, title) in zip(axes.flat, panels):
             ax.clear()
             selected = [r for r in rows if key in r]
             count_key = None
-            if key.endswith('_early_warning_recall'):
+            if (key == 'safety_value/training_loss' and (entry_seconds is not None or peak_seconds is not None)
+                    or key == 'safety_value/pair_peak_fit_conflict_fraction'):
+                count_key = 'safety_value/optimizer_updates'
+            elif key.endswith('_early_warning_recall'):
                 count_key = key.replace('_early_warning_recall', '_early_warning_count')
+            elif key.endswith('_target_positive_recall'):
+                count_key = key.replace('_target_positive_recall', '_target_positive_count')
             elif key.endswith('_observed_safe_positive_rate'):
                 count_key = key.replace('_observed_safe_positive_rate', '_observed_safe_count')
+            elif key.endswith('_current_unsafe_recall'):
+                count_key = key.replace('_current_unsafe_recall', '_current_unsafe_count')
             values = [r[key] if count_key is None or r.get(count_key, 1) > 0
                       else math.nan for r in selected]
             ax.plot([r["iteration"] for r in selected], values, marker='.', markersize=3)
@@ -72,9 +119,31 @@ def main():
                 ax.set_ylim(0, 1)
                 ax.set_ylabel("Fraction (0–1)")
         latest = rows[-1]["iteration"] if rows else 0
+        note = (f"Pair diagnostics: observed peak over {pair_seconds:g} s. Complete windows only."
+                if pair_seconds is not None else
+                "Safe-window positives: finite-horizon proxy, not a strict false-positive rate.")
+        if future_seconds is not None:
+            note = f'Pair diagnostics: clearance at +{future_seconds:g} s. Complete pair histories only.'
+            if 'safety_value/pair_early_events' in rows[-1]:
+                events = rows[-1]['safety_value/pair_early_events']
+                near = rows[-1]['safety_value/pair_near_safe_events']
+                note += f' Round {latest}: {events:g} early-entry and {near:g} near-safe pair events.'
+        if entry_seconds is not None:
+            pairs = rows[-1]['safety_value/pair_entry_paired_events']
+            candidates = rows[-1]['safety_value/pair_entry_candidate_events']
+            note = f'First entry within {entry_seconds:g} s. Round {latest}: {pairs:g}/{candidates:g} events paired.'
+        if peak_seconds is not None:
+            counts = [rows[-1][f'safety_value/pair_peak_fit_{name}']
+                      for name in ('warning', 'matched_safe', 'independent_safe')]
+            note = (f'Peak over {peak_seconds:g} s. Round {latest}: '
+                    f'{counts[0]:g} warnings, {counts[1]:g} matched safe, {counts[2]:g} independent safe.')
+        if rows and "safety_value/pair_lower_bound_samples" in rows[-1]:
+            count = rows[-1]["safety_value/pair_lower_bound_samples"]
+            early = rows[-1]["safety_value/pair_lower_bound_early_warning_samples"]
+            note += f" Round {latest}: {count:g} lower bounds ({early:g} early-warning)."
         fig.suptitle(f"{args.run_dir.name} | Round {latest}" +
                      ("" if rows else " | Waiting for local metrics...") +
-                     "\nSafe-window positives: finite-horizon proxy, not a strict false-positive rate."
+                     f"\n{note}"
                      "\nGaps indicate rounds with no eligible samples (N/A).",
                      fontsize=11)
         if args.once:

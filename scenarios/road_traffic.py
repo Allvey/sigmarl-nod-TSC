@@ -3197,12 +3197,28 @@ class ScenarioRoadTraffic(BaseScenario):
             # Full physical pair labels are evaluation targets only, never Actor
             # inputs. Snapshot before done()/respawn can clear contact flags.
             info['testing_pair_contact'] = self.collisions.with_agents[:, agent_index].clone()
-        if self.parameters.safety_value_input_mode == 'compact_v1':
+        value_modes = getattr(self, 'safety_value_input_modes',
+                              (self.parameters.safety_value_input_mode,))
+        if 'sigmarl_v120' in value_modes:
+            # Reuse SigmaRL's normalized actor observations before nearest-neighbor selection.
+            obs = self.observations
+            own = self._observe_self(agent_index)
+            info['sigmarl_value_node'] = torch.cat([field for field in own if field is not None], -1)
+            info['sigmarl_value_pair'] = torch.cat((
+                obs.past_vertices.get_latest()[:, agent_index].flatten(-2),
+                obs.past_vel.get_latest()[:, agent_index],
+                obs.past_distance_to_agents.get_latest()[:, agent_index, :, None],
+            ), -1)
+        if 'compact_v1' in value_modes:
             from utilities.nod_marl.compact_value import scenario_features
             node, motion = scenario_features(self)
             info['compact_node_base'] = node[:, agent_index].clone()
             info['compact_pair_motion'] = motion[:, agent_index].clone()
             info['compact_pair_contact'] = self.collisions.with_agents[:, agent_index].clone()
+            if getattr(self.parameters, 'safety_value_map_route_features', False):
+                routes, counts = self._compact_value_map_features
+                info['compact_pair_map_routes'] = routes[:, agent_index].clone()
+                info['compact_pair_map_route_count'] = counts[:, agent_index].clone()
         if self.parameters.control_rate_limits:
             control_state = agent.dynamics.control_state()
             # Ignore discontinuities introduced by respawns, and do not damp

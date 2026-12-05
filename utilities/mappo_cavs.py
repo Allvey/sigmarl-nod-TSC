@@ -617,11 +617,12 @@ def mappo_cavs(parameters: Parameters):
         _bind_frozen_nod(nod_manager, safety_value_manager, parameters)
         safety_manager.load_if_available(prefix + '_safety_critic.pth', load_optimizer=True)
         finetune = parameters.safety_training_mode == 'finetune'
+        resume_value = parameters.training_init_resume_value_optimizer
         value_path = prefix + '_safety_value.pth'
         if parameters.safety_value_fresh_init:
             with open(prefix + '_data.json', encoding='utf-8') as handle:
                 source_parameters = json.load(handle)['parameters']
-            compact_fresh = parameters.safety_value_input_mode == 'compact_v1'
+            compact_fresh = safety_value_manager.compact
             if source_parameters.get('is_using_safety_value_shadow', True) and not compact_fresh:
                 raise ValueError('Fresh Value initialization requires a policy/NOD-only source stage')
             for key in ('n_agents', 'reward_profile', 'road_safety_geometry', 'safety_boundary_margin',
@@ -634,7 +635,9 @@ def mappo_cavs(parameters: Parameters):
                     sampler_checkpoint = torch.load(value_path, map_location=parameters.device)
                     safety_value_manager.sampler_state = sampler_checkpoint['sampler_state']
                     safety_value_manager.start_buffer_state = sampler_checkpoint.get('start_buffer_state')
-                print('[INFO] Fresh compact Safety Value (13 node / 16 pair, '
+                value_contract = safety_value_manager.contract
+                print(f'[INFO] Fresh Safety Value {safety_value_manager.input_mode} '
+                      f'({value_contract["observation_dim"]} node / {value_contract["pair_dim"]} pair, '
                       f'pooling={parameters.safety_value_pooling}); Actor/Critic/NOD fixed')
             else:
                 print('[INFO] Fresh Safety Value; Actor/critic/messages frozen for '
@@ -642,13 +645,18 @@ def mappo_cavs(parameters: Parameters):
         elif auxiliary_only and not os.path.isfile(value_path):
             print('[INFO] Auxiliary-only: fresh Safety Value; base Actor/Critic/messages fixed')
         elif not safety_value_manager.load_if_available(
-                value_path, load_optimizer=not (finetune or value_only),
+                value_path, load_optimizer=resume_value or not (finetune or value_only),
                 continue_sampler=value_only or parameters.training_init_continue_value_sampling):
             raise ValueError('Training initialization requires a compatible Safety Value checkpoint')
-        if finetune or value_only:
+        if resume_value:
+            if not safety_value_manager.optimizer.state:
+                raise ValueError('Value optimizer continuation requires compatible saved Adam state')
+            print(f'[INFO] Resumed Safety Value Adam state after {safety_value_manager.rollouts} '
+                  f'rollouts; continuing sampling RNG and start buffers')
+        elif finetune or value_only:
             safety_value_manager.updates = safety_value_manager.rollouts = safety_value_manager.frames = 0
             safety_value_manager.barrier_fit_batches = 0
-        if parameters.training_init_continue_value_sampling:
+        if parameters.training_init_continue_value_sampling and not resume_value:
             print('[INFO] Continuing Value sampling RNG and compatible critical-start buffers; '
                   'control ramp starts from the new phase')
         print(f'[INFO] Initialized experiment from {prefix}; output: {parameters.where_to_save}')
@@ -998,13 +1006,14 @@ def mappo_cavs(parameters: Parameters):
                      if gate_parameters else None)
     finetune_actor_batches = int(gate_progress.item()) if gate_progress is not None else 0
     aligned_best_score = -math.inf
+    compact_intent = safety_value_manager.input_mode == 'compact_v1'
     try:
         for tensordict_data in collector:
             if safety_value_manager.enabled and (parameters.safety_value_opinion_context
-                                                 or safety_value_manager.compact):
+                                                 or compact_intent):
                 from utilities.nod_marl.value_context import prepare_value_successors
                 prepare_value_successors(tensordict_data, policy)
-                if safety_value_manager.compact:
+                if compact_intent:
                     from utilities.nod_marl.compact_value import prepare_compact_intents
                     prepare_compact_intents(tensordict_data, policy)
             # Snapshot the same pre-PPO policy on an isolated deterministic rollout.
@@ -1709,7 +1718,7 @@ def mappo_cavs(parameters: Parameters):
                     bundle=('final_policy_critic_nod_safety_value' if safety_value_manager.enabled
                             else 'final_policy_critic_nod'),
                     road_geometry=parameters.road_safety_geometry,
-                    value_context=('compact_v1' if safety_value_manager.compact else
+                    value_context=(safety_value_manager.input_mode if safety_value_manager.compact else
                                    'causal_opinion_history' if safety_value_manager.enabled else 'disabled'),
                 )
             with open(parameters.where_to_save + 'final_data.json', 'w') as handle:

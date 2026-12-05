@@ -1,6 +1,183 @@
 # CBF 基础训练与 NOD / 策略轨迹 Safety Value 接续训练
 
-## 当前执行：独立几何标签的 Safety Value，100 轮
+## 当前执行：10 步车车风险峰值，接续到累计 1000 轮
+
+从第 500 轮的 `final` 检查点再训练 500 轮，恢复 Safety Value 权重、Adam 状态、采样 RNG 和关键起点缓冲。学习率继续使用 `3e-4`。接续日志的第 1 轮对应累计第 501 轮。
+
+```bash
+WANDB_MODE=offline python main_training.py --method nod \
+  --config configs/current/policy_rollout_safety/19_pair_peak_10step_1000.json
+```
+
+```bash
+run_root=checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403
+python -m scripts.monitor_safety_value "$run_root/19_pair_peak_10step_1000/"
+
+python -m scripts.evaluate_cbf_safety_value_refit \
+  --config configs/current/policy_rollout_safety/19_pair_peak_10step_1000.json \
+  --before "$run_root/19_pair_peak_10step_500/final_safety_value.pth" \
+  --seeds 101 202 303 --alarm-rate 0.01 \
+  --output "$run_root/19_pair_peak_10step_1000/compare_to_500.json"
+```
+
+## 对照配置：10 步车车风险峰值，接续到累计 500 轮
+
+从第 200 轮的 `final` 检查点再训练 300 轮，恢复 Safety Value 权重、Adam 状态、采样 RNG 和关键起点缓冲。Value 学习率继续使用 `3e-4`。接续输出放在 `19_pair_peak_10step_500/`，接续日志的第 1 轮对应累计第 201 轮。
+
+```bash
+WANDB_MODE=offline python main_training.py --method nod \
+  --config configs/current/policy_rollout_safety/19_pair_peak_10step_500.json
+```
+
+```bash
+run_root=checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403
+python -m scripts.monitor_safety_value "$run_root/19_pair_peak_10step_500/"
+
+python -m scripts.evaluate_cbf_safety_value_refit \
+  --config configs/current/policy_rollout_safety/19_pair_peak_10step_500.json \
+  --before "$run_root/19_pair_peak_10step_200/final_safety_value.pth" \
+  --seeds 101 202 303 --alarm-rate 0.01 \
+  --output "$run_root/19_pair_peak_10step_500/compare_to_200.json"
+```
+
+## 对照配置：10 步车车风险峰值与事件采样，200 轮
+
+第 19 版沿用第 18 版的冻结 Actor、NOD、Value 网络和 MSE。标签取同一车辆对未来 10 步（0.5 秒）的有符号风险最大值。
+同一次交互的重置前最后一帧参与峰值计算。提前截断的窗口保留已观测到的正峰值，其余截断窗口跳过。
+
+每轮拟合以 **37.5% 预警正样本、37.5% 同一冲突的配对负样本、25% 独立安全负样本** 为目标。
+每次冲突最多取最早的 5 个预警起点，配对负样本在第一个预警起点之前 5 帧内寻找，未来 10 步必须完整且无越界。
+独立安全样本从记录中始终未越界的同车对轨迹取样，覆盖近距会车和常规安全行驶。
+缺少配对负样本时保留已有预警正样本，全轮没有预警正样本时跳过拟合。实际采样比例和截断正样本数写入 `training_metrics.jsonl`。
+
+```bash
+WANDB_MODE=offline python main_training.py --method nod \
+  --config configs/current/policy_rollout_safety/19_pair_peak_10step_200.json
+```
+
+```bash
+run_root=checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403
+python -m scripts.monitor_safety_value "$run_root/19_pair_peak_10step_200/"
+
+python -m scripts.evaluate_cbf_safety_value_refit \
+  --config configs/current/policy_rollout_safety/19_pair_peak_10step_200.json \
+  --before "$run_root/18_pair_first_entry_10step_200/final_safety_value.pth" \
+  --seeds 101 202 303 --alarm-rate 0.01 \
+  --output "$run_root/19_pair_peak_10step_200/matched_recall.json"
+```
+
+## 对照配置：SigmaRL 风格观测的车车 Value，200 轮
+
+第 14 版复用 SigmaRL 1.2.0 风格归一化观测。本车 10 维由纵向车速、三个局部导航点、
+到参考线距离和到左右边界距离组成。每条邻车边 11 维由四个局部车身角点、二维速度和车车中心距组成。
+Value 按可见性掩码和车辆身份组织邻车。Attention 汇总邻车，GRU 累积本车的交互历史，
+预测头分别输出各车辆对的风险。短时运动派生量、地图候选摘要、NOD 与 Actor 意图从 Value 直接输入中移出。
+
+沿用第 13 版的冻结 Actor 和 NOD、采样初始状态、种子和 200 轮训练设置。
+标签仍为 1 秒真实轨迹的多圆风险峰值，截断窗口中的已见正风险继续作为下界。
+
+```bash
+WANDB_MODE=offline python main_training.py --method nod \
+  --config configs/current/policy_rollout_safety/14_pair_window_1s_sigmarl_obs_200.json
+```
+
+```bash
+run_root=checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403
+python -m scripts.monitor_safety_value "$run_root/14_pair_window_1s_sigmarl_obs_200/"
+
+python -m scripts.evaluate_cbf_safety_value_refit \
+  --config configs/current/policy_rollout_safety/14_pair_window_1s_sigmarl_obs_200.json \
+  --before "$run_root/13_pair_window_1s_map_routes_200/final_safety_value.pth" \
+  --seeds 101 202 303 404 505 --alarm-rate 0.01 --motion-breakdown \
+  --output "$run_root/14_pair_window_1s_sigmarl_obs_200/heldout_pair_window_comparison.json"
+```
+
+## 对照配置：加入地图候选路线的车车 Value，200 轮
+
+本车用自己的导航路线。对于每辆可见邻车，用当前的位置、航向和速度匹配公开地图路线库，
+排除朝向相差超过 45° 或超出半个车道宽度的路线。保留距离接近最佳匹配的候选，按观测速度
+沿路线推进 1 秒，并去除在这 1 秒内几何上重复的候选。匹配失败时用当前速度和航向直线外推。
+
+在同一组预测时刻计算车身多圆净距。成对输入从 16 维增加到 19 维，新增最小净距（按车长归一化）、
+达到最小净距的时间占预测窗口的比例，以及触及安全余量的候选比例。最后一项由候选计数得到，
+每条候选具有相同权重。它表示候选集合中的风险分布。1 秒未来实际轨迹仍只用于监督。
+
+```bash
+WANDB_MODE=offline python main_training.py --method nod --config configs/current/policy_rollout_safety/13_pair_window_1s_map_routes_200.json
+```
+
+与第 12 版使用相同的冻结策略、NOD、种子、采样参数、标签、损失和训练轮数。只重新初始化并训练 Value。
+共有层和原 16 维对应权重采用同种子初始化，新增三列权重从零开始学习。
+训练后在同一批普通起点轨迹上比较两版，重点看 1% 安全窗口报警率下的预警召回（整体与转向组）。
+输出中的 `map_routes` 分别给出直线回退、单路线和多路线窗口的数量及其报警表现。
+
+```bash
+run_root=checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403
+python -m scripts.monitor_safety_value "$run_root/13_pair_window_1s_map_routes_200/"
+
+python -m scripts.evaluate_cbf_safety_value_refit \
+  --config configs/current/policy_rollout_safety/13_pair_window_1s_map_routes_200.json \
+  --before "$run_root/12_pair_window_1s_lower_bound_200/final_safety_value.pth" \
+  --seeds 101 202 303 404 505 --alarm-rate 0.01 --motion-breakdown \
+  --output "$run_root/13_pair_window_1s_map_routes_200/heldout_pair_window_comparison.json"
+```
+
+## 对照配置：用截断窗口的已知危险训练车车 Value，200 轮
+
+```bash
+WANDB_MODE=offline python main_training.py --method nod --config configs/current/policy_rollout_safety/12_pair_window_1s_lower_bound_200.json
+```
+
+从与 11 相同的 Actor、任务 Critic、NOD 和采样状态开始，使用相同种子重新初始化 Value。
+完整窗口继续回归 1 秒峰值。截断前已经观测到危险的车辆对加入正样本组，使用
+`max(0, 已观测峰值 - 预测值)^2`。截断但尚未观测到危险的窗口继续屏蔽。
+`pair_lower_bound_samples` 记录补回的样本，`pair_lower_bound_early_warning_samples` 记录其中当前仍安全的样本。
+训练日志的 MAE 和召回率沿用完整窗口口径。
+
+```bash
+python -m scripts.monitor_safety_value checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403/12_pair_window_1s_lower_bound_200/
+```
+
+训练完成后，用独立种子的普通起点采集一批共同轨迹，比较 11 和 12 在相同 1% 安全窗口报警率下的预警召回。
+报告同时给出零阈值结果和每个种子的样本数。1% 对应这批数据上的经验 ROC 点。
+第 11 版训练 100 轮，第 12 版训练 200 轮，最终权重的差异同时包含训练轮数与下界监督的影响。
+
+```bash
+run_root=checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403
+python -m scripts.evaluate_cbf_safety_value_refit \
+  --config configs/current/policy_rollout_safety/12_pair_window_1s_lower_bound_200.json \
+  --before "$run_root/11_pair_window_1s_value_100/final_safety_value.pth" \
+  --seeds 101 202 303 404 505 --alarm-rate 0.01 \
+  --output "$run_root/12_pair_window_1s_lower_bound_200/heldout_pair_window_comparison.json"
+```
+
+可加 `--motion-breakdown` 按邻车实际运动拆分结果。分组检查从预测时刻到首次侵犯安全余量
+（安全窗口则到窗口结束）之间是否出现至少 15° 的转向或 0.2 m/s 的速度下降。
+各组使用全体窗口匹配得到的阈值，因此 1% 报警率对应整体统计。
+报告的 `turn_cues` 进一步检查转向预警窗口在预测时刻已有的航向变化。
+它分别统计 Value 输入中的历史平均转向率和上一观测步的转向率，比较方向一致、反向、幅度低于阈值以及历史缺失的窗口。
+实际转向方向只用于事后分组。
+
+## 对照配置：车车固定 1 秒风险预测，100 轮
+
+```bash
+WANDB_MODE=offline python main_training.py --method nod --config configs/current/policy_rollout_safety/11_pair_window_1s_value_100.json
+```
+
+从 `03_control_critical/final` 读取冻结的 Actor、任务 Critic 和 NOD，重新初始化 Value。
+每个车辆对单独用当前至未来 1 秒内的多圆几何风险峰值做监督。当前配置包含当前帧和后续 20 步。
+道路和碰撞槽位在 Value 训练中屏蔽，正负组损失权重沿用 0.5/0.5。
+车辆身份变化、可见性中断和采集截断会使窗口失效。终止前的后继状态可以作为完整窗口的最后一帧。
+`pair_incomplete_window_observed_positive_count` 统计已看到危险、但因窗口不完整而被排除的成对样本。
+
+```bash
+python -m scripts.monitor_safety_value checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403/11_pair_window_1s_value_100/
+```
+
+监控曲线使用完整的 1 秒窗口，分别检查预警召回和当前已危险的召回。
+安全窗口报警率衡量这套标签下的报警，比较 10 和 11 时需要用同一批 1 秒窗口重新评分。
+
+## 对照配置：独立几何标签的 Safety Value，100 轮
 
 ```bash
 WANDB_MODE=offline python main_training.py --method nod --config configs/current/policy_rollout_safety/10_independent_geometry_value_100.json
@@ -121,7 +298,7 @@ GRU 使用完整的 128 步连续轨迹进行反向传播，不把历史帧随�
 | `07_attention_gru_value.json` | 注意力 | GRU 64 | `07_attention_gru_value/` |
 | `09_attention_gru_value_100.json` | 注意力 | GRU 64 | `09_attention_gru_value_100/` |
 
-**09 为已完成的旧标签 100 轮对照；当前执行顶部的 10 配置。**
+**09、10 和 11 为已完成的 100 轮对照，当前执行顶部的 12 配置。**
 07 保留为已完成的 20 轮实验；06 保留为可选结构消融。
 05、06、07 都固定读取 `03_control_critical/final` 的 Actor/Critic/NOD，
 从同一采样随机状态及起点缓存开始，各自重新初始化 Value 后训练 20 轮。
