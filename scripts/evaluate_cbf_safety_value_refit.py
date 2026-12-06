@@ -164,7 +164,7 @@ def pair_window_scores(before, after, rollout, *, motion_breakdown=False):
     def common_contract(manager):
         feature_keys = {"input_mode", "observation_dim", "pair_dim", "features",
                         "history_seconds", "feature_lookahead", "intent", "motion",
-                        "map_route_features"}
+                        "map_route_features", "route_waypoints"}
         if entry_or_peak_comparison:
             # Score both heads against the new target on the same physical data.
             feature_keys.update(('target', 'horizon_steps', 'truncated_positive'))
@@ -198,6 +198,10 @@ def pair_window_scores(before, after, rollout, *, motion_breakdown=False):
         for name, value in predictions.items()
     }
     route_counts = rollout.get(("agents", "info", "compact_pair_map_route_count"), None)
+    waypoints = rollout.get(("agents", "info", "sigmarl_value_route_waypoints"), None)
+    if route_counts is None and waypoints is not None:
+        from utilities.nod_marl.map_route_value import WAYPOINT_SLOTS
+        route_counts = waypoints[..., 4:2 + 3 * WAYPOINT_SLOTS:3].sum(-1)
     if route_counts is not None:
         n_agents = route_counts.shape[-1]
         groups = {"fallback": route_counts == 0, "single": route_counts == 1,
@@ -344,6 +348,7 @@ def evaluate_seed(config, after_path, seed, before_path=None, *, motion_breakdow
         if after.pair_only:
             sampling.safety_value_challenging_fraction = 0.
             sampling.safety_value_map_route_features = before.map_routes or after.map_routes
+            sampling.safety_value_route_waypoints = before.route_waypoints or after.route_waypoints
         sampler = DeterministicSafetySampler(sampling, policy, env.scenario.nod_manager, before)
         rollout, _ = sampler.collect()
         if after.pair_only:

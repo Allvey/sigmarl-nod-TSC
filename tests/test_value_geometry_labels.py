@@ -25,6 +25,46 @@ FUTURE_MSE_CONFIG = 'configs/current/policy_rollout_safety/16_pair_future_5step_
 FUTURE_EVENT_CONFIG = 'configs/current/policy_rollout_safety/17_pair_future_5step_event_sampling_200.json'
 FIRST_ENTRY_CONFIG = 'configs/current/policy_rollout_safety/18_pair_first_entry_10step_200.json'
 PEAK_CONFIG = 'configs/current/policy_rollout_safety/19_pair_peak_10step_200.json'
+WAYPOINT_CONFIG = 'configs/current/policy_rollout_safety/20_pair_peak_route_waypoints_200.json'
+WAYPOINT_SCHEDULE_CONFIG = 'configs/current/policy_rollout_safety/20_pair_peak_route_waypoints_500.json'
+
+
+def test_waypoint_warm_start_and_matched_peak_comparison(tmp_path):
+    from scripts.evaluate_cbf_safety_value_refit import pair_window_scores
+
+    p = Parameters.from_json(WAYPOINT_CONFIG)
+    original = Parameters.from_dict(dict(p.to_dict(), safety_value_route_waypoints=False))
+    before = SafetyValueManager(original, 32, ('agents', 'observation'))
+    after = SafetyValueManager(p, 32, ('agents', 'observation'))
+    path = tmp_path / 'before.pth'
+    torch.save(before.checkpoint_state(), path)
+    assert not after.load_if_available(path)
+    assert after.load_if_available(path, expand_waypoints=True)
+    assert not after.optimizer.state
+    assert after.model.edge[0].weight[:, 11:].eq(0).all()
+
+    td = make_compact_td()[:, :1].expand(1, 20).clone()
+    key = ('agents', 'info', 'sigmarl_value_route_waypoints')
+    waypoints = torch.zeros(1, 20, 3, 3, 15)
+    waypoints[..., :4] = .25
+    waypoints[..., 4] = 1.
+    td.set(key, waypoints)
+    td.set(('agents', 'info', 'sigmarl_value_node'), torch.zeros(1, 20, 3, 10))
+    td.set(('agents', 'info', 'sigmarl_value_pair'), torch.zeros(1, 20, 3, 3, 11))
+    td.set('next', td.clone())
+    td.set(('next', 'done'), torch.zeros(1, 20, 1, dtype=torch.bool))
+    old_state, new_state = before.state(td), after.state(td)
+    torch.testing.assert_close(new_state['pair'][..., :11], old_state['pair'])
+    torch.testing.assert_close(new_state['pair'][..., 11:][new_state['mask']],
+                               waypoints[new_state['mask']])
+    assert new_state['pair'][~new_state['mask']].eq(0).all()
+    torch.testing.assert_close(after.model(new_state), before.model(old_state))
+    scores = pair_window_scores(before, after, td)
+    assert scores['after']['safe'].numel() > 0
+    torch.testing.assert_close(scores['after']['safe'], scores['before']['safe'])
+    torch.testing.assert_close(scores['after']['map_routes']['single']['safe'], scores['after']['safe'])
+    torch.save(after.checkpoint_state(), path)
+    assert after.load_if_available(path)
 
 
 def test_pair_future_uses_only_the_exact_successor_and_keeps_terminal_physics():
@@ -141,6 +181,7 @@ def test_pair_peak_run_fits_three_classes_and_compares_to_first_entry():
     td['next', 'done'][:, 14] = True
     fit = manager.train_on_rollout(td)
     assert fit['optimizer_updates'] == 1
+    assert fit['learning_rate'] == p.safety_value_lr
     assert fit['pair_peak_fit_warning'] == fit['pair_peak_fit_matched_safe'] == 5
     assert fit['pair_peak_fit_independent_safe'] == 3  # Nearest discrete quota.
     from scripts.evaluate_cbf_safety_value_refit import pair_window_scores
@@ -148,6 +189,46 @@ def test_pair_peak_run_fits_three_classes_and_compares_to_first_entry():
     scores = pair_window_scores(old, manager, td)
     assert scores['before']['warning'].numel() == scores['after']['warning'].numel() == 20
     assert scores['before']['safe'].numel() == scores['after']['safe'].numel() > 0
+
+
+def test_waypoint_cosine_schedule_tracks_rollouts_and_resumes_adam(tmp_path):
+    p = Parameters.from_json(WAYPOINT_SCHEDULE_CONFIG)
+    assert p.n_iters == 500
+    assert Parameters.from_dict(p.to_dict()).to_dict() == p.to_dict()
+    with pytest.raises(ValueError, match='cosine schedule'):
+        Parameters.from_dict(dict(p.to_dict(), safety_value_lr_decay_rollouts=0))
+    p.safety_value_num_epochs = 1
+    manager = SafetyValueManager(p, 32, ('agents', 'observation'))
+    td = make_compact_td()[:, :1].expand(1, 19).clone()
+    info = td['agents', 'info']
+    info.set('sigmarl_value_node', torch.zeros(1, 19, 3, 10))
+    info.set('sigmarl_value_pair', torch.zeros(1, 19, 3, 3, 11))
+    info.set('sigmarl_value_route_waypoints', torch.zeros(1, 19, 3, 3, 15))
+    info['nod_world_pos'][..., 1, 0] = .35
+    td.set('next', td.clone())
+    td.set(('next', 'done'), torch.zeros(1, 19, 1, dtype=torch.bool))
+
+    # A rollout without warning examples still advances the schedule.
+    manager.rollouts = 99
+    hold = manager.train_on_rollout(td)
+    assert hold['optimizer_updates'] == 0 and hold['learning_rate'] == pytest.approx(3e-4)
+    assert manager.rollouts == 100
+
+    td['next', 'agents', 'info', 'nod_world_pos'][:, 14, 1] = info['nod_world_pos'][:, 14, 0]
+    td['next', 'done'][:, 14] = True
+    start_decay = manager.train_on_rollout(td)
+    assert start_decay['optimizer_updates'] == 1 and 2e-4 < start_decay['learning_rate'] < 3e-4
+    manager.rollouts = 249
+    path = tmp_path / 'scheduled_value.pth'
+    torch.save(manager.checkpoint_state(), path)
+    resumed = SafetyValueManager(p, 32, ('agents', 'observation'))
+    assert resumed.load_if_available(path, load_optimizer=True)
+    assert resumed.rollouts == 249 and resumed.optimizer.state
+    assert resumed.train_on_rollout(td)['learning_rate'] == pytest.approx(2e-4)
+    for rollout in (400, 401, 500):
+        resumed.rollouts = rollout - 1
+        assert resumed.train_on_rollout(td)['learning_rate'] == pytest.approx(1e-4)
+        assert resumed.optimizer.param_groups[0]['lr'] == pytest.approx(1e-4)
 
 
 def test_first_entry_fit_skips_unpaired_rollouts_and_matches_new_eval_target():

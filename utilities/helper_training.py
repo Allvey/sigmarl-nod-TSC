@@ -866,6 +866,7 @@ class Parameters:
         safety_value_opinion_context: bool = False,
         safety_value_input_mode: str = "legacy",
         safety_value_map_route_features: bool = False,
+        safety_value_route_waypoints: bool = False,
         safety_value_pooling: str = "mean",
         safety_value_recurrent: bool = False,
         safety_value_label_mode: str = "legacy",
@@ -873,6 +874,9 @@ class Parameters:
         safety_value_label_gap: float = 0.0,
         safety_value_fresh_init: bool = False,
         safety_value_lr: float = 3e-4,
+        safety_value_lr_min: Optional[float] = None,
+        safety_value_lr_hold_rollouts: int = 0,
+        safety_value_lr_decay_rollouts: int = 0,
         safety_value_gamma: float = 0.99,
         safety_value_target_tau: float = 0.05,
         safety_value_num_epochs: int = 4,
@@ -1198,6 +1202,10 @@ class Parameters:
                 and safety_value_label_mode in {'pair_window_1s', 'pair_window_1s_lower_bound'}):
             raise ValueError('Map route features require compact Value-only pair-window training')
         self.safety_value_map_route_features = safety_value_map_route_features
+        if safety_value_route_waypoints and not (
+                safety_value_input_mode == 'sigmarl_v120' and nod_training_mode == 'value_only'):
+            raise ValueError('Route waypoints require SigmaRL-style pair Value-only training')
+        self.safety_value_route_waypoints = safety_value_route_waypoints
         if safety_value_pooling not in {'mean', 'attention'}:
             raise ValueError('safety_value_pooling must be mean or attention')
         if safety_value_pooling == 'attention' and not compact_value:
@@ -1276,6 +1284,9 @@ class Parameters:
         self.is_using_safety_value_shadow = is_using_safety_value_shadow
         self.safety_value_hidden_dim = safety_value_hidden_dim
         self.safety_value_lr = safety_value_lr
+        self.safety_value_lr_min = safety_value_lr_min
+        self.safety_value_lr_hold_rollouts = safety_value_lr_hold_rollouts
+        self.safety_value_lr_decay_rollouts = safety_value_lr_decay_rollouts
         self.safety_value_gamma = safety_value_gamma
         self.safety_value_target_tau = safety_value_target_tau
         self.safety_value_num_epochs = safety_value_num_epochs
@@ -1499,6 +1510,14 @@ class Parameters:
                 or not 0 < safety_value_target_tau <= 1
                 or not math.isfinite(safety_value_lr) or safety_value_lr <= 0):
             raise ValueError("Invalid Stage-8A Safety Value configuration")
+        if (any(type(count) is not int or count < 0 for count in
+                (safety_value_lr_hold_rollouts, safety_value_lr_decay_rollouts))
+                or (safety_value_lr_min is None and
+                    (safety_value_lr_hold_rollouts or safety_value_lr_decay_rollouts))
+                or (safety_value_lr_min is not None and
+                    (not is_using_safety_value_shadow or safety_value_lr_decay_rollouts == 0
+                     or not 0 < safety_value_lr_min <= safety_value_lr))):
+            raise ValueError('Safety Value cosine schedule requires a positive decay length and valid LR floor')
         self.is_using_safety_constraint = is_using_safety_constraint
         self.safety_constraint_warmup_batches = safety_constraint_warmup_batches
         self.safety_constraint_initial_weight = safety_constraint_initial_weight

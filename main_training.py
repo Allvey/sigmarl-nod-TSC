@@ -42,8 +42,15 @@ if parameters.is_using_safety_value_shadow:
     print(f"[INFO] Value inputs={parameters.safety_value_input_mode}; "
           f"neighbor pooling={parameters.safety_value_pooling}; "
           f"Value GRU={parameters.safety_value_recurrent}")
+    if parameters.safety_value_route_waypoints:
+        print('[INFO] Value neighborhood: public-map waypoint candidates with validity masks')
     print(f"[INFO] Value labels={parameters.safety_value_label_mode}; "
           f"sign gap={parameters.safety_value_label_gap}")
+    if parameters.safety_value_lr_min is not None:
+        print(f'[INFO] Value learning rate: {parameters.safety_value_lr:g} for '
+              f'{parameters.safety_value_lr_hold_rollouts} rollouts, then cosine to '
+              f'{parameters.safety_value_lr_min:g} over '
+              f'{parameters.safety_value_lr_decay_rollouts} rollouts, then hold the floor')
 if parameters.reward_profile == "cbf_vehicle":
     print(f"[INFO] CBF reward: alpha={parameters.cbf_reward_alpha}/s; "
           f"fixed scale={parameters.cbf_reward_normalizer}m^2/s; "

@@ -11,6 +11,12 @@ from .vehicle_geometry import circle_offsets, geometry_options
 HORIZON = 1.0
 FEATURE_DIM = 3
 MAX_HEADING_ERROR = math.pi / 4
+WAYPOINT_SLOTS = 3
+WAYPOINT_NEAR_STEP = 4
+WAYPOINT_FAR_STEP = 8
+WAYPOINT_PREVIEW_STEPS = 32
+# Shared near point, three (far x, far y, valid) slots, then two near-point offsets.
+WAYPOINT_DIM = 2 + 3 * WAYPOINT_SLOTS + 2 * (WAYPOINT_SLOTS - 1)
 
 
 def _segments(points):
@@ -130,12 +136,7 @@ class PublicMapRoutes:
         self.cells = torch.tensor([cell + [-1] * (width - len(cell)) for cell in cells],
                                   device=points.device)
 
-    def hypotheses(self, pos, vel, yaw, times):
-        fallback, fallback_yaw = _straight(pos, vel, yaw, times)
-        count = torch.zeros(len(pos), dtype=torch.long, device=pos.device)
-        if not self.n_routes:
-            return fallback[:, None], fallback_yaw[:, None], (count == 0)[:, None], count
-
+    def _match(self, pos, yaw):
         heading = torch.stack((yaw.cos(), yaw.sin()), -1)
         start, tangent, length, _ = self.geometry
         cell = ((pos - self.origin) / self.cell_size).floor().long()
@@ -157,16 +158,26 @@ class PublicMapRoutes:
         slots = ids.new_full(closest.shape, ids.shape[-1])
         slots.scatter_reduce_(1, route, torch.where(at_minimum, cell_slot, ids.shape[-1]), "amin")
         vehicle, route_id = admissible.nonzero(as_tuple=True)
+        slot = slots[vehicle, route_id]
+        return (admissible, closest, vehicle, route_id,
+                segment[vehicle, slot], along[vehicle, slot])
+
+    def hypotheses(self, pos, vel, yaw, times):
+        fallback, fallback_yaw = _straight(pos, vel, yaw, times)
+        count = torch.zeros(len(pos), dtype=torch.long, device=pos.device)
+        if not self.n_routes:
+            return fallback[:, None], fallback_yaw[:, None], (count == 0)[:, None], count
+
+        admissible, _, vehicle, route_id, segment, along = self._match(pos, yaw)
         ranks = admissible.long().cumsum(-1)[vehicle, route_id] - 1
         width = max(1, int(admissible.sum(-1).max()))
         points = fallback[:, None].expand(-1, width, -1, -1).clone()
         angles = fallback_yaw[:, None].expand(-1, width, -1).clone()
         valid = torch.zeros_like(angles[..., 0], dtype=torch.bool)
         if len(vehicle):
-            slot = slots[vehicle, route_id]
             points[vehicle, ranks], angles[vehicle, ranks] = _sample_pose(
-                tuple(t[route_id] for t in self.geometry), segment[vehicle, slot],
-                along[vehicle, slot], self.loops[route_id], pos[vehicle], vel[vehicle],
+                tuple(t[route_id] for t in self.geometry), segment,
+                along, self.loops[route_id], pos[vehicle], vel[vehicle],
                 yaw[vehicle], times)
             valid[vehicle, ranks] = True
         if width > 1:
@@ -181,6 +192,93 @@ class PublicMapRoutes:
         count = valid.sum(-1)
         valid[:, 0] |= count == 0
         return points, angles, valid, count
+
+    def waypoints(self, pos, yaw, vehicle_length):
+        """Map-only near/far points, with distinct forward corridors and empty slots."""
+        shape = (len(pos), WAYPOINT_SLOTS)
+        empty = pos.new_zeros(*shape, 2)
+        valid = torch.zeros(shape, device=pos.device, dtype=torch.bool)
+        if not self.n_routes or not len(pos):
+            return empty, empty.clone(), valid
+        admissible, closest, vehicle, route, segment, along = self._match(pos, yaw)
+        if not len(vehicle):
+            return empty, empty.clone(), valid
+
+        start, tangent, length, arc_end = (field[route] for field in self.geometry)
+        row = torch.arange(len(route), device=pos.device)
+        steps = torch.arange(WAYPOINT_PREVIEW_STEPS + 1, device=pos.device)
+        progress = (arc_end - length)[row, segment] + along
+        travel = progress[:, None] + steps * (vehicle_length / WAYPOINT_NEAR_STEP)
+        total = arc_end[:, -1:]
+        loop = self.loops[route, None]
+        on_map = loop | (travel <= total + 1e-6)
+        arc = torch.where(loop, travel.remainder(total), torch.minimum(travel, total))
+        index = torch.searchsorted(arc_end, arc.contiguous(), right=True)
+        last = torch.where(length > 1e-8, torch.arange(length.shape[-1], device=pos.device), 0).amax(-1)
+        index = torch.minimum(index, last[:, None])
+        distance = arc - (arc_end - length)[row[:, None], index]
+        samples = start[row[:, None], index] + distance[..., None] * tangent[row[:, None], index]
+
+        # Rank by match error, then available distance and finally catalog order.
+        ranks = admissible.long().cumsum(-1)[vehicle, route] - 1
+        width = int(admissible.sum(-1).max())
+        candidates = pos.new_zeros(len(pos), width, len(steps), 2)
+        candidates[vehicle, ranks] = samples
+        extent = ranks.new_zeros(len(pos), width)
+        extent[vehicle, ranks] = on_map.sum(-1) - 1
+        error = pos.new_full(extent.shape, torch.inf)
+        error[vehicle, ranks] = closest[vehicle, route]
+        order = extent.argsort(dim=-1, descending=True, stable=True)
+        order = order.gather(-1, error.gather(-1, order).argsort(dim=-1, stable=True))
+        available = extent >= WAYPOINT_FAR_STEP
+        chosen = ranks.new_zeros(shape)
+        batch = torch.arange(len(pos), device=pos.device)
+        for slot in range(WAYPOINT_SLOTS):
+            eligible = available.gather(-1, order)
+            valid[:, slot] = eligible.any(-1)
+            selected = order[batch, eligible.long().argmax(-1)]
+            chosen[:, slot] = selected
+            common = steps <= torch.minimum(extent, extent[batch, selected, None])[..., None]
+            separation = (candidates - candidates[batch, selected, None]).square().sum(-1)
+            duplicate = (separation.masked_fill(~common, 0).amax(-1)
+                         <= (self.match_radius / 5) ** 2)
+            available &= ~duplicate
+
+        paths = candidates[batch[:, None], chosen]
+        extent = extent[batch[:, None], chosen]
+        # Move the far point past the first useful separation from each other
+        # branch, up to the mapped extent and the bounded spatial preview.
+        separated = (paths[:, :, None] - paths[:, None, :]).square().sum(-1) >= self.match_radius ** 2
+        separated &= valid[:, :, None, None] & valid[:, None, :, None]
+        separated &= steps <= torch.minimum(extent[:, :, None], extent[:, None, :])[..., None]
+        first = torch.where(separated, steps, len(steps)).amin(-1)
+        far_step = first.masked_fill(first == len(steps), 0).amax(-1).clamp_min(WAYPOINT_FAR_STEP)
+        far = paths[batch[:, None], torch.arange(WAYPOINT_SLOTS, device=pos.device), far_step]
+        return (paths[..., WAYPOINT_NEAR_STEP, :].masked_fill(~valid[..., None], 0.),
+                far.masked_fill(~valid[..., None], 0.), valid)
+
+
+@torch.no_grad()
+def route_waypoint_features(scenario, pos, yaw):
+    """Encode public map points in each observer's normalized body frame."""
+    from utilities.constants import AGENTS, SCENARIOS
+    from .compact_value import body_frame
+
+    if not hasattr(scenario, '_value_waypoint_routes'):
+        lane_width = SCENARIOS[scenario.parameters.scenario_type]['lane_width']
+        scenario._value_waypoint_routes = PublicMapRoutes(scenario.map.parser, lane_width)
+    near, far, valid = scenario._value_waypoint_routes.waypoints(
+        pos.flatten(0, 1), yaw.flatten(), AGENTS['length'])
+    near, far, valid = (tensor.unflatten(0, pos.shape[:2]) for tensor in (near, far, valid))
+    scale = scenario.normalizers.pos
+    angle = yaw[:, :, None, None]
+    near_local = body_frame(near[:, None] - pos[:, :, None, None], angle) / scale
+    far_local = body_frame(far[:, None] - pos[:, :, None, None], angle) / scale
+    valid = valid[:, None, :, :, None].expand_as(far_local[..., :1])
+    slots = torch.cat((far_local, valid), -1).masked_fill(~valid, 0.)
+    shared_near = near_local[..., 0, :].masked_fill(~valid[..., 0, :], 0.)
+    offsets = (near_local[..., 1:, :] - near_local[..., :1, :]).masked_fill(~valid[..., 1:, :], 0.)
+    return torch.cat((shared_near, slots.flatten(-2), offsets.flatten(-2)), -1)
 
 
 def own_route_pose(path, count, loop, pos, vel, yaw, times, match_radius):

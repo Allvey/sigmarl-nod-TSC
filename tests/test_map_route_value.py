@@ -6,7 +6,9 @@ import torch
 
 from tests.test_compact_value import make_compact_td
 from utilities.helper_training import Parameters
-from utilities.nod_marl.map_route_value import PublicMapRoutes, own_route_pose, route_pair_features
+from utilities.nod_marl.map_route_value import (
+    PublicMapRoutes, own_route_pose, route_pair_features, route_waypoint_features,
+)
 from utilities.nod_marl.safety_value import SafetyValueManager
 
 
@@ -36,6 +38,37 @@ def test_map_forecast_keeps_distinct_reachable_branches_and_falls_back():
     torch.testing.assert_close(angles[0, valid[0], 0], yaw[0].expand(2))
     assert points[0, valid[0], -1, 1].amax() > .2
     torch.testing.assert_close(points[-1, valid[-1], -1], (pos[-1] + vel[-1])[None])
+
+
+def test_waypoints_reach_beyond_shared_approach_and_do_not_invent_routes():
+    routes = catalog(
+        route((-.8, 0.), (0., 0.), (.8, 0.)),
+        route((-.8, 0.), (0., 0.), (0., .8)),
+        route((-.8, 0.), (0., 0.), (0., -.8)),
+        route((-.8, 0.), (0., 0.), (.8, 0.)),  # same branch
+    )
+    model = PublicMapRoutes(routes, .15)
+    pos = torch.tensor([[-.4, 0.], [2., 2.], [.72, 0.], [-.4, 0.]])
+    near, far, valid = model.waypoints(pos, torch.tensor([0., 0., 0., torch.pi]), .16)
+    assert valid.sum(-1).tolist() == [3, 0, 0, 0]
+    torch.testing.assert_close(near[0], torch.tensor([[-.24, 0.]]).expand(3, 2))
+    assert far[0, 1, 1] > .04 and far[0, 2, 1] < -.04
+    assert near[1:].eq(0).all() and far[1:].eq(0).all()
+
+
+def test_waypoint_encoding_preserves_two_distinct_near_points_and_zeroes_padding():
+    model = PublicMapRoutes(catalog(route((-1., -.02), (1., -.02)),
+                                    route((-1., .02), (1., .02))), .15)
+    scenario = SimpleNamespace(_value_waypoint_routes=model, normalizers=SimpleNamespace(pos=2.))
+    pos = torch.tensor([[[.1, 1.], [-.3, 0.], [3., 3.]]])
+    yaw = torch.tensor([[torch.pi / 2, 0., 0.]])
+    features = route_waypoint_features(scenario, pos, yaw)
+    pair = features[0, 0, 1]
+    torch.testing.assert_close(pair[:2], torch.tensor([-.51, .12]))
+    torch.testing.assert_close(pair[11:13], torch.tensor([.02, 0.]), atol=1e-6, rtol=0)
+    assert pair[[4, 7, 10]].tolist() == [1., 1., 0.]
+    assert pair[8:11].eq(0).all() and pair[13:].eq(0).all()
+    assert features[0, 0, 2].eq(0).all()
 
 
 def test_own_route_can_continue_through_loop_seam():

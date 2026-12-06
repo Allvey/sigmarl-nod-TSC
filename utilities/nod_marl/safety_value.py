@@ -812,6 +812,7 @@ class SafetyValueManager:
         self.input_mode = parameters.safety_value_input_mode
         self.compact = self.input_mode != 'legacy'
         self.map_routes = getattr(parameters, 'safety_value_map_route_features', False)
+        self.route_waypoints = parameters.safety_value_route_waypoints
         self.recurrent = parameters.safety_value_recurrent
         self.independent_geometry = parameters.safety_value_label_mode == "independent_geometry"
         self.pair_window_lower_bound = parameters.safety_value_label_mode == "pair_window_1s_lower_bound"
@@ -994,6 +995,14 @@ class SafetyValueManager:
             self.contract.update(input_mode=self.input_mode, observation_dim=SIGMARL_NODE_DIM,
                                  pair_dim=SIGMARL_PAIR_DIM,
                                  features='sigmarl_v120_ego_route_and_neighbor_vertices')
+            if self.route_waypoints:
+                from .map_route_value import WAYPOINT_DIM, WAYPOINT_SLOTS, WAYPOINT_PREVIEW_STEPS
+                compact_dimensions = (SIGMARL_NODE_DIM, SIGMARL_PAIR_DIM + WAYPOINT_DIM)
+                self.contract.update(pair_dim=compact_dimensions[1], route_waypoints=dict(
+                    version=1, source='observed_pose_and_public_directed_route_catalog',
+                    capacity=WAYPOINT_SLOTS, preview_quarter_lengths=WAYPOINT_PREVIEW_STEPS,
+                    frame='normalized_ego', padding='zero_with_per_route_validity',
+                    fields='first_near,far_xy_and_valid_per_route,near_offsets_for_other_routes'))
         elif self.compact:
             from .compact_value import NODE_DIM, PAIR_DIM, HISTORY_SECONDS, LOOKAHEAD
             self.contract.update(input_mode='compact_v1', observation_dim=NODE_DIM,
@@ -1129,6 +1138,8 @@ class SafetyValueManager:
             info = td.get(('agents', 'info'))
             state['node'] = info.get('sigmarl_value_node').detach()
             pair = info.get('sigmarl_value_pair').detach()
+            if self.route_waypoints:
+                pair = torch.cat((pair, info.get('sigmarl_value_route_waypoints').detach()), -1)
             state['pair'] = torch.where(state['mask'].unsqueeze(-1), pair, 0.)
         elif self.compact:
             from .compact_value import compact_state
@@ -1163,6 +1174,15 @@ class SafetyValueManager:
     def train_on_rollout(self, td):
         if not self.enabled:
             return {}
+        p = self.parameters
+        if p.safety_value_lr_min is not None:
+            # Count collected rollouts even when no eligible collision window is fitted.
+            decay_step = self.rollouts + 1 - p.safety_value_lr_hold_rollouts
+            progress = min(1., max(0., decay_step / p.safety_value_lr_decay_rollouts))
+            fraction = 0.5 * (1. + math.cos(math.pi * progress))
+            lr = p.safety_value_lr_min + (p.safety_value_lr - p.safety_value_lr_min) * fraction
+            for group in self.optimizer.param_groups:
+                group['lr'] = lr
         current, following = self.state(td), self.state(td.get("next"))
         done = td.get(("next", "done"))
         gamma = self.parameters.safety_value_gamma
@@ -1249,7 +1269,8 @@ class SafetyValueManager:
         if not all(torch.isfinite(x).all() for x in (current["pair"], current["node"], y, before)):
             raise ValueError("Non-finite Stage-8A Safety State Value data")
         metrics = {"shadow_only": 1., "actor_updates": 0., "valid_samples": float(valid.sum()),
-                   "invalid_ratio": float((~valid).float().mean()), "optimizer_updates": 0.}
+                   "invalid_ratio": float((~valid).float().mean()), "optimizer_updates": 0.,
+                   "learning_rate": float(self.optimizer.param_groups[0]['lr'])}
         metrics.update(floor_metrics)
         # All reported errors use pre-fit predictions. Observed suffix max is
         # a finite-window diagnostic, not ground truth for the infinite future.
@@ -1445,7 +1466,8 @@ class SafetyValueManager:
                     start_buffer_state=self.start_buffer_state,
                     barrier_contract=self.barrier_contract, barrier_fit_batches=self.barrier_fit_batches)
 
-    def load_if_available(self, path, *, load_optimizer=False, continue_sampler=False):
+    def load_if_available(self, path, *, load_optimizer=False, continue_sampler=False,
+                          expand_waypoints=False):
         if not self.enabled:
             return False
         if not Path(path).is_file():
@@ -1453,7 +1475,17 @@ class SafetyValueManager:
             print("[INFO] Safety Value:", self.last_load_info)
             return False
         checkpoint = torch.load(path, map_location=self.parameters.device)
-        if checkpoint.get("contract") != self.contract:
+        expanded = False
+        if checkpoint.get('contract') != self.contract and expand_waypoints and self.route_waypoints:
+            from .compact_value import SIGMARL_PAIR_DIM
+            base_contract = dict(self.contract, pair_dim=SIGMARL_PAIR_DIM)
+            del base_contract['route_waypoints']
+            if checkpoint.get('contract') == base_contract and not load_optimizer:
+                weights = checkpoint['model']['edge.0.weight']
+                checkpoint['model']['edge.0.weight'] = F.pad(
+                    weights, (0, self.contract['pair_dim'] - SIGMARL_PAIR_DIM))
+                expanded = True
+        if checkpoint.get('contract') != self.contract and not expanded:
             self.last_load_info = "incompatible State Value contract; fresh shadow Value (old Q is not migrated)"
             print("[WARN] Safety Value:", self.last_load_info)
             return False
@@ -1481,6 +1513,8 @@ class SafetyValueManager:
             self.sampler_state = checkpoint["sampler_state"]
             self.start_buffer_state = checkpoint.get("start_buffer_state")
         self.last_load_info = "loaded shadow Value; not used for action selection"
+        if expanded:
+            self.last_load_info += '; initialized new waypoint weights to zero with fresh Adam'
         if load_optimizer and loss_changed:
             self.last_load_info += "; optimizer reset after loss contract change"
         if load_optimizer and (barrier_changed or loss_changed) and self.parameters.safety_control_mode in {'barrier_fixed', 'barrier_opinion', 'dgppo'}:

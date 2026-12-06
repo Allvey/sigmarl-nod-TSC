@@ -646,7 +646,8 @@ def mappo_cavs(parameters: Parameters):
             print('[INFO] Auxiliary-only: fresh Safety Value; base Actor/Critic/messages fixed')
         elif not safety_value_manager.load_if_available(
                 value_path, load_optimizer=resume_value or not (finetune or value_only),
-                continue_sampler=value_only or parameters.training_init_continue_value_sampling):
+                continue_sampler=value_only or parameters.training_init_continue_value_sampling,
+                expand_waypoints=value_only and parameters.safety_value_route_waypoints):
             raise ValueError('Training initialization requires a compatible Safety Value checkpoint')
         if resume_value:
             if not safety_value_manager.optimizer.state:

@@ -2310,6 +2310,10 @@ class ScenarioRoadTraffic(BaseScenario):
             .transpose(0, 1)
             .squeeze(-1)
         )
+        if self.parameters.safety_value_route_waypoints:
+            from utilities.nod_marl.map_route_value import route_waypoint_features
+            self._safety_value_route_waypoints = route_waypoint_features(
+                self, positions_global, rotations_global)
 
         lengths_global = torch.tensor(
             [a.shape.length for a in self.world.agents],
@@ -3209,6 +3213,8 @@ class ScenarioRoadTraffic(BaseScenario):
                 obs.past_vel.get_latest()[:, agent_index],
                 obs.past_distance_to_agents.get_latest()[:, agent_index, :, None],
             ), -1)
+            if self.parameters.safety_value_route_waypoints:
+                info['sigmarl_value_route_waypoints'] = self._safety_value_route_waypoints[:, agent_index]
         if 'compact_v1' in value_modes:
             from utilities.nod_marl.compact_value import scenario_features
             node, motion = scenario_features(self)

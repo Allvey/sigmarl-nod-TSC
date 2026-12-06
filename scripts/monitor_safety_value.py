@@ -31,6 +31,7 @@ PAIR_FUTURE_PANELS = (
     ('safety_value/pair_target_positive_recall', 'Future-unsafe recall\n↑ Higher is better'),
     ('safety_value/pair_observed_safe_positive_rate', 'Future-safe alarm fraction\n↓ Assess with recall'),
 )
+VALUE_LR_KEY = 'safety_value/learning_rate'
 
 
 def read_metrics(path):
@@ -92,6 +93,8 @@ def main():
         elif rows and rows[-1].get('safety_value/collision_head_enabled') == 0:
             panels = tuple((key.replace('_collision_', '_road_'),
                             title.replace('Contact', 'Road')) for key, title in PANELS)
+        if panels[-1][0] == PAIR_FUTURE_PANELS[-1][0] and any(VALUE_LR_KEY in row for row in rows):
+            panels = (*panels[:-1], (VALUE_LR_KEY, 'Safety Value learning rate'))
         for ax, (key, title) in zip(axes.flat, panels):
             ax.clear()
             selected = [r for r in rows if key in r]
@@ -118,6 +121,9 @@ def main():
             if "fraction" in title or "recall" in title:
                 ax.set_ylim(0, 1)
                 ax.set_ylabel("Fraction (0–1)")
+            if key == VALUE_LR_KEY:
+                ax.set_title(f'{title}\nLatest {values[-1]:.3g}')
+                ax.yaxis.set_major_formatter('{x:.2e}')
         latest = rows[-1]["iteration"] if rows else 0
         note = (f"Pair diagnostics: observed peak over {pair_seconds:g} s. Complete windows only."
                 if pair_seconds is not None else
