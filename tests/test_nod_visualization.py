@@ -5,7 +5,9 @@ import pytest
 import torch
 
 from test_dgppo_opinion import sample, params
-from utilities.nod_marl.visualization import opinion_alpha_lines
+from tensordict import TensorDict
+from utilities.nod_marl.safety_value import PairSafetyValue
+from utilities.nod_marl.visualization import RecurrentValueOverlay, opinion_alpha_lines
 
 
 def fixture():
@@ -57,6 +59,26 @@ def test_empty_neighbors_and_invalid_selection_are_explicit():
     state['valid'][..., :3] = False
     assert opinion_alpha_lines(td, manager)[-1] == 'No visible NOD neighbors'
     assert '0..2' in opinion_alpha_lines(td, manager, agent_index=9)[-1]
+
+
+def test_overlay_value_matches_causal_sequence_across_respawn_and_terminal():
+    model = PairSafetyValue(0, 8, compact=True, recurrent=True, compact_dimensions=(2, 3))
+    generator = torch.Generator().manual_seed(13)
+    generation = torch.tensor([[[0, 0], [1, 0], [1, 0]]])
+    state = dict(
+        node=torch.rand(1, 3, 2, 2, generator=generator),
+        pair=torch.rand(1, 3, 2, 2, 3, generator=generator),
+        mask=torch.tensor([[[[False, True], [True, False]]] * 3]),
+        ego_gen=generation.unsqueeze(-1),
+        recurrent_reset=torch.tensor([[[True, True], [True, False], [True, True]]]),
+    )
+    done = torch.tensor([[[False], [True], [False]]])
+    overlay = RecurrentValueOverlay()
+    values = []
+    for step in range(3):
+        snapshot = TensorDict({'next': {'done': done[:, step]}}, batch_size=[1])
+        values.append(overlay.predict(model, snapshot, {key: value[:, step] for key, value in state.items()}))
+    torch.testing.assert_close(torch.stack(values, dim=1), model(state))
 
 
 def test_display_uses_saved_gain_without_amplifying_displayed_raw_opinion():

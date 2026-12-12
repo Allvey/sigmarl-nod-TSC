@@ -289,6 +289,9 @@ class Evaluation:
         self.reuse_cached_rollouts = kwargs.pop("reuse_cached_rollouts", True)
         self.save_rollout_cache = kwargs.pop("save_rollout_cache", True)
         self.export_machine_readable = kwargs.pop("export_machine_readable", False)
+        self.checkpoint_kind = kwargs.pop("checkpoint_kind", "best")
+        if self.checkpoint_kind not in {"best", "final"}:
+            raise ValueError("checkpoint_kind must be best or final")
         self.ttc_threshold_seconds = kwargs.pop("ttc_threshold_seconds", None)
         self.measure_trajectory_jerk = kwargs.pop("measure_trajectory_jerk", False)
         self.measure_centerline_deviation = kwargs.pop("measure_centerline_deviation", True)
@@ -329,15 +332,20 @@ class Evaluation:
 
     def _load_parameters(self):
         """
-        Load the metadata belonging to the highest-reward policy checkpoint.
+        Load the metadata belonging to the selected policy checkpoint.
 
         Official SigmaRL/XP-MARL metadata predates NOD and the safety modules.
         Parameters.from_dict fills new defaults, so those additions must be
         disabled explicitly to preserve the published Actor architecture.
         """
-        _, path_to_json_file, checkpoint_prefix = select_best_checkpoint(
-            Path(self.model_i_path)
-        )
+        model_dir = Path(self.model_i_path)
+        if self.checkpoint_kind == "final":
+            path_to_json_file, checkpoint_prefix = model_dir / "final_data.json", "final"
+            for path in (path_to_json_file, model_dir / "final_policy.pth"):
+                if not path.is_file():
+                    raise FileNotFoundError(f"Missing final checkpoint file: {path}")
+        else:
+            _, path_to_json_file, checkpoint_prefix = select_best_checkpoint(model_dir)
         with path_to_json_file.open("r", encoding="utf-8") as file:
             data = json.load(file)
         self.saved_data = SaveData.from_dict(data)
@@ -346,6 +354,8 @@ class Evaluation:
         self.resolved_model_backends[self.model_i] = resolve_backend(
             self.model_backends[self.model_i], raw_parameters
         )
+        if self.checkpoint_kind == "final" and self.resolved_model_backends[self.model_i] != "current":
+            raise ValueError("Final checkpoint evaluation requires the current runtime")
         self.selected_checkpoint_metadata = path_to_json_file
         if "is_using_nod_opinion" not in raw_parameters:
             self.parameters.is_using_nod_opinion = False
@@ -372,7 +382,7 @@ class Evaluation:
         self.parameters.is_real_time_rendering = False
         self.parameters.is_save_eval_results = True
         self.parameters.is_load_model = True
-        self.parameters.is_load_final_model = False
+        self.parameters.is_load_final_model = self.checkpoint_kind == "final"
         self.parameters.is_load_out_td = True
         self.parameters.n_agents = self.num_agents
         self.parameters.max_steps = self.simulation_steps
@@ -497,11 +507,13 @@ class Evaluation:
             "runtime_backend": "current", "trainer": "utilities.mappo_cavs",
             "scene_assets": scene_asset_record(self.scenario_type),
         }
-        # Load the model with the highest reward
-        self.parameters.episode_reward_mean_current = (
-            find_the_highest_reward_among_all_models(self.model_i_path)
-        )
-        self.parameters.model_name = get_model_name(parameters=self.parameters)
+        if self.parameters.is_load_final_model:
+            self.parameters.model_name = "final"
+        else:
+            self.parameters.episode_reward_mean_current = (
+                find_the_highest_reward_among_all_models(self.model_i_path)
+            )
+            self.parameters.model_name = get_model_name(parameters=self.parameters)
         path_eval_out_td = (
             self.parameters.where_to_save
             + self.parameters.model_name

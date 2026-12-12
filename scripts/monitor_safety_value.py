@@ -31,6 +31,16 @@ PAIR_FUTURE_PANELS = (
     ('safety_value/pair_target_positive_recall', 'Future-unsafe recall\n↑ Higher is better'),
     ('safety_value/pair_observed_safe_positive_rate', 'Future-safe alarm fraction\n↓ Assess with recall'),
 )
+ROAD_PEAK_PANELS = (
+    (PANELS[0][0], 'Road Value training loss\n↓ Lower is better'),
+    ('safety_value/road_peak_mae', 'Peak road margin MAE\n↓ Lower is better'),
+    ('safety_value/road_persistence_mae', 'Current road margin baseline MAE\nModel MAE should be lower'),
+    ('safety_value/normal_road_early_warning_recall', 'Road-entry recall\n↑ Higher is better'),
+    ('safety_value/normal_road_observed_safe_positive_rate',
+     'Safe-window alarm fraction\n↓ Assess with recall'),
+    ('safety_value/normal_road_early_warning_count', 'Road-entry recall denominator [samples]'),
+)
+ROAD_SPLIT_KEYS = {key for key, _ in ROAD_PEAK_PANELS[3:]}
 VALUE_LR_KEY = 'safety_value/learning_rate'
 
 
@@ -45,6 +55,12 @@ def read_metrics(path):
             # The trainer may still be writing the last line.
             continue
     return rows
+
+
+def metric_series(rows, key, count_key=None):
+    selected = [r for r in rows if key in r]
+    return ([r["iteration"] for r in selected],
+            [r[key] if count_key is None or r.get(count_key, 1) > 0 else math.nan for r in selected])
 
 
 def main():
@@ -72,7 +88,10 @@ def main():
         future_seconds = rows[-1].get('safety_value/pair_future_seconds') if rows else None
         entry_seconds = rows[-1].get('safety_value/pair_entry_seconds') if rows else None
         peak_seconds = rows[-1].get('safety_value/pair_peak_seconds') if rows else None
-        if peak_seconds is not None:
+        road_seconds = rows[-1].get('safety_value/road_peak_seconds') if rows else None
+        if road_seconds is not None:
+            panels = ROAD_PEAK_PANELS
+        elif peak_seconds is not None:
             panels = (PAIR_FUTURE_PANELS[0],
                       ('safety_value/pair_future_mae_m', 'Peak clearance MAE [m]\n↓ Lower is better'),
                       PAIR_FUTURE_PANELS[2], PAIR_FUTURE_PANELS[3],
@@ -97,7 +116,6 @@ def main():
             panels = (*panels[:-1], (VALUE_LR_KEY, 'Safety Value learning rate'))
         for ax, (key, title) in zip(axes.flat, panels):
             ax.clear()
-            selected = [r for r in rows if key in r]
             count_key = None
             if (key == 'safety_value/training_loss' and (entry_seconds is not None or peak_seconds is not None)
                     or key == 'safety_value/pair_peak_fit_conflict_fraction'):
@@ -110,16 +128,27 @@ def main():
                 count_key = key.replace('_observed_safe_positive_rate', '_observed_safe_count')
             elif key.endswith('_current_unsafe_recall'):
                 count_key = key.replace('_current_unsafe_recall', '_current_unsafe_count')
-            values = [r[key] if count_key is None or r.get(count_key, 1) > 0
-                      else math.nan for r in selected]
-            ax.plot([r["iteration"] for r in selected], values, marker='.', markersize=3)
-            if selected and not any(math.isfinite(v) for v in values):
+            rounds, values = metric_series(rows, key, count_key)
+            split_road = road_seconds is not None and key in ROAD_SPLIT_KEYS
+            if split_road:
+                ax.plot(rounds, values, marker='o', markersize=4, label='Ordinary starts')
+                challenge_key = key.replace('/normal_road_', '/challenge_road_')
+                challenge_count = count_key.replace('/normal_road_', '/challenge_road_') if count_key else None
+                challenge_rounds, challenge_values = metric_series(rows, challenge_key, challenge_count)
+                ax.plot(challenge_rounds, challenge_values, marker='.', markersize=4,
+                        label='Risk-enriched starts')
+                ax.legend(loc='best', fontsize=8)
+                if rounds and not any(math.isfinite(v) for v in values):
+                    ax.text(.02, .08, 'Ordinary starts: N/A', transform=ax.transAxes, fontsize=8)
+            else:
+                ax.plot(rounds, values, marker='.', markersize=3)
+            if not split_road and rounds and not any(math.isfinite(v) for v in values):
                 ax.text(.5, .5, 'N/A: no eligible samples', ha='center', transform=ax.transAxes)
             ax.set_title(title)
             ax.set_xlabel("Training round")
             ax.grid(alpha=.25)
-            if "fraction" in title or "recall" in title:
-                ax.set_ylim(0, 1)
+            if "fraction" in title or ("recall" in title and not key.endswith('_count')):
+                ax.set_ylim((-.025, 1.025) if split_road else (0, 1))
                 ax.set_ylabel("Fraction (0–1)")
             if key == VALUE_LR_KEY:
                 ax.set_title(f'{title}\nLatest {values[-1]:.3g}')
@@ -138,7 +167,13 @@ def main():
             pairs = rows[-1]['safety_value/pair_entry_paired_events']
             candidates = rows[-1]['safety_value/pair_entry_candidate_events']
             note = f'First entry within {entry_seconds:g} s. Round {latest}: {pairs:g}/{candidates:g} events paired.'
-        if peak_seconds is not None:
+        if road_seconds is not None:
+            ordinary = rows[-1].get('safety_value/normal_road_early_warning_count', 0.)
+            challenge = rows[-1].get('safety_value/challenge_road_early_warning_count', 0.)
+            note = (f'Road margin peak over {road_seconds:g} s. Round {latest}: '
+                    f'{ordinary:g} ordinary and {challenge:g} risk-enriched early-warning samples.\n'
+                    'Pre-fit training diagnostics.')
+        elif peak_seconds is not None:
             counts = [rows[-1][f'safety_value/pair_peak_fit_{name}']
                       for name in ('warning', 'matched_safe', 'independent_safe')]
             note = (f'Peak over {peak_seconds:g} s. Round {latest}: '

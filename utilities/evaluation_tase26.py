@@ -42,6 +42,8 @@ def main() -> None:
         help="Optional model directories, in the same order as --legends; default compares four methods including TSC.",
     )
     parser.add_argument("--legends", nargs="+")
+    parser.add_argument("--checkpoint-kind", choices=("best", "final"), default="best",
+                        help="Use final bundles for an explicit list of models from the current runtime.")
     parser.add_argument("--without-tsc", action="store_true", help="Keep the fixed three-method comparison")
     parser.add_argument("--tsc-project", default=str(DEFAULT_TSC_PROJECT), help="Original TSC project directory")
     parser.add_argument("--tsc-model-path", default="outputs/TSC/seed5/", help="TSC model directory relative to --tsc-project, or absolute")
@@ -75,6 +77,8 @@ def main() -> None:
     parser.add_argument("--measure-inference-time", action="store_true")
     args = parser.parse_args()
     use_default_models = args.model_paths is None
+    if args.checkpoint_kind == "final" and use_default_models:
+        parser.error("--checkpoint-kind final requires explicit --model-paths")
     include_tsc = use_default_models and not args.without_tsc
     args.output_root = args.output_root or (
         ("outputs/benchmarks/paper_metrics_with_tsc/"
@@ -82,7 +86,8 @@ def main() -> None:
         if include_tsc else
         ("outputs/benchmarks/paper_metrics_original_baselines/" + args.baseline_checkpoints
         + ("/config_v1_2_0" if args.baseline_checkpoints == "retrained" else "")
-        + ("/three_methods" if use_default_models else "/custom_methods"))
+        + ("/three_methods" if use_default_models else
+           "/custom_methods_final" if args.checkpoint_kind == "final" else "/custom_methods"))
     )
     if use_default_models:
         if args.baseline_checkpoints == "released":
@@ -178,6 +183,7 @@ def main() -> None:
             reuse_cached_rollouts=False,
             save_rollout_cache=False,
             export_machine_readable=True,
+            checkpoint_kind=args.checkpoint_kind,
             measure_centerline_deviation=False,
             ttc_threshold_seconds=None,
             measure_throughput=True,

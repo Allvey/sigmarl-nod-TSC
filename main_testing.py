@@ -18,7 +18,7 @@ import json
 from utilities.mappo_cavs import mappo_cavs
 
 from utilities.constants import SCENARIOS
-from utilities.nod_marl.visualization import opinion_alpha_lines
+from utilities.nod_marl.visualization import RecurrentValueOverlay, opinion_alpha_lines
 from utilities.testing_rule_policy import TestingRulePolicy, assign_rule_vehicles
 from utilities.testing_rule_coordinator import CONTROLLER_VERSION
 from utilities.testing_evaluation import rule_run_name, summarize_rule_run
@@ -304,6 +304,8 @@ try:
                 + "\n"
             )
 
+        recurrent_overlay = RecurrentValueOverlay()
+
         def render_and_log(env, td):
             step_val = None
             if (
@@ -397,6 +399,7 @@ try:
                         td, getattr(env.scenario, "safety_value_manager", None),
                         agent_index=int(parameters.visualize_observed_neighbors_agent_index),
                         env_index=0,
+                        recurrent_value=recurrent_overlay,
                         decision_time=(max(0, step_val - 1) * parameters.dt
                                        if step_val is not None else None))
                 }

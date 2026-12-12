@@ -808,6 +808,8 @@ class Parameters:
         nod_evidence_gate_sequence_length: int = 1,
         nod_evidence_gate_only_iters: int = 0,
         nod_evidence_gate_target: str = "evidence",
+        nod_evidence_gate_freeze: bool = False,
+        nod_evidence_gate_supervision_weight: float = 0.0,
         training_checkpoint_preupdate: bool = False,
         training_checkpoint_interval: int = 0,
         nod_sensing_range: float = 0.8,
@@ -869,8 +871,15 @@ class Parameters:
         safety_value_route_waypoints: bool = False,
         safety_value_pooling: str = "mean",
         safety_value_recurrent: bool = False,
+        safety_value_actor_finetune: bool = False,
+        safety_value_frozen_checkpoint: str = None,
+        safety_value_actor_refresh: bool = False,
         safety_value_label_mode: str = "legacy",
+        safety_value_train_road_head: bool = False,
+        # None uses the original checkpoint contract. False/True load a fitted road head for A/B.
+        safety_value_road_control: Optional[bool] = None,
         safety_value_pair_event_sampling: bool = False,
+        safety_value_pair_opposing_hard_negatives: bool = False,
         safety_value_label_gap: float = 0.0,
         safety_value_fresh_init: bool = False,
         safety_value_lr: float = 3e-4,
@@ -911,6 +920,8 @@ class Parameters:
         dgppo_schedule: bool = True,
         dgppo_penalty_scale: float = 1.0,
         dgppo_penalty_cap: Optional[float] = None,
+        dgppo_opinion_penalty_gain: float = 0.0,
+        dgppo_opinion_warning_margin: float = 0.0,
         dgppo_ramp_batches: int = 0,
         dgppo_opinion_ramp: bool = False,
         # Optional sampled-action penalty; separate from Value/barrier targets.
@@ -932,8 +943,10 @@ class Parameters:
         safety_barrier_kappa_max: float = 0.06,
         nod_freeze_training: bool = False,
         nod_training_mode: str = "joint",
+        nod_auxiliary_training_iters: Optional[int] = None,
         nod_candidate_init_mode: str = "behavior",
         training_init_checkpoint: str = None,
+        training_init_checkpoint_kind: str = "prefix",
         training_init_continue_value_sampling: bool = False,
         training_init_resume_value_optimizer: bool = False,
         # Stage 6: independent temporal deadlock prediction.
@@ -989,6 +1002,7 @@ class Parameters:
         safety_training_mode: str = "scratch",  # opt-in fixed-policy warmup followed by bounded fine-tuning
         safety_finetune_lr: float = 5e-5,
         safety_finetune_target_kl: float = 0.01,
+        safety_finetune_fixed_ppo_updates: int = 0,
         dgppo_task_mode: str = "gated",  # additive retains task advantages on unsafe samples
     ):
         if reward_profile not in {"legacy", "sigmarl160_distance", "cbf_vehicle"}:
@@ -1060,16 +1074,25 @@ class Parameters:
         self.safety_training_mode = safety_training_mode
         self.safety_finetune_lr = safety_finetune_lr
         self.safety_finetune_target_kl = safety_finetune_target_kl
+        if (type(safety_finetune_fixed_ppo_updates) is not int or safety_finetune_fixed_ppo_updates < 0
+                or (safety_finetune_fixed_ppo_updates > 0 and (
+                    safety_training_mode != 'finetune'
+                    or safety_finetune_fixed_ppo_updates > num_epochs * (frames_per_batch // minibatch_size)))):
+            raise ValueError('Fixed PPO update budget must fit the fine-tuning minibatch schedule')
+        self.safety_finetune_fixed_ppo_updates = safety_finetune_fixed_ppo_updates
         if safety_training_mode == 'finetune':
             envelope_shadow_only = is_using_action_envelope_training and not is_using_safety_constraint
+            fitted_barrier = (
+                is_using_safety_constraint and dgppo_weight > 0
+                and (safety_barrier_warmup_batches > 0 or (
+                    safety_value_opinion_context and safety_barrier_warmup_batches == 0))
+            )
             if (safety_control_mode != 'dgppo'
-                    or (not envelope_shadow_only and (not is_using_safety_constraint
-                        or dgppo_weight <= 0 or (safety_barrier_warmup_batches < 1
-                            and not (safety_value_opinion_context and safety_barrier_warmup_batches == 0))))
+                    or not (envelope_shadow_only or fitted_barrier or safety_value_actor_finetune)
                     or is_using_prioritized_marl or is_prb or not is_using_safety_value_shadow
                     or (not is_load_model and not training_init_checkpoint)):
                 raise ValueError('Fine-tuning requires a pinned initialization, shadow Value, no priority replay, '
-                                 'and either physical DGPPO with positive warmup or action-envelope-only control')
+                                 'and a supported safety fine-tuning mode')
             # A fine-tuning LR deliberately takes precedence over the PPO profile.
             lr = safety_finetune_lr
             lr_min = min(lr_min, lr)
@@ -1177,18 +1200,32 @@ class Parameters:
         if safety_value_input_mode not in {'legacy', 'compact_v1', 'sigmarl_v120'}:
             raise ValueError('Unknown safety_value_input_mode')
         compact_value = safety_value_input_mode != 'legacy'
+        if safety_value_frozen_checkpoint is not None and (
+                not isinstance(safety_value_frozen_checkpoint, str) or not safety_value_frozen_checkpoint.strip()):
+            raise ValueError('safety_value_frozen_checkpoint must be a nonempty checkpoint path')
+        joint_frozen_value = safety_value_frozen_checkpoint is not None
+        joint_nod_finetune = safety_value_actor_finetune and not nod_freeze_training
+        fits_auxiliary_pair_value = (
+            nod_training_mode == 'auxiliary_only' and safety_value_input_mode == 'sigmarl_v120'
+            and safety_value_label_mode == 'pair_peak_10step' and safety_value_fresh_init
+            and not training_init_continue_value_sampling
+        )
         if compact_value and not (
-                is_using_nod_actor and is_using_nod_opinion and nod_freeze_training
+                is_using_nod_actor and is_using_nod_opinion
+                and (nod_freeze_training or joint_frozen_value or joint_nod_finetune
+                     or fits_auxiliary_pair_value)
                 and vehicle_risk_geometry == 'multi_circle' and n_points_short_term >= 3
                 and not safety_value_opinion_context):
-            raise ValueError('Compact Value requires frozen causal NOD, multi-circle geometry, '
+            raise ValueError('Compact Value requires a compatible causal NOD profile, multi-circle geometry, '
                              'three route points, and safety_value_opinion_context=False')
         self.safety_value_input_mode = safety_value_input_mode
         pair_window_mode = safety_value_label_mode in {'pair_window_1s', 'pair_window_1s_lower_bound'}
         pair_future_mode = safety_value_label_mode == 'pair_future_5step'
         pair_entry_mode = safety_value_label_mode == 'pair_first_entry_10step'
         pair_peak_mode = safety_value_label_mode == 'pair_peak_10step'
-        pair_only_mode = pair_window_mode or pair_future_mode or pair_entry_mode or pair_peak_mode
+        pair_dgppo_mode = safety_value_label_mode == 'pair_dgppo_lambda'
+        pair_only_mode = (pair_window_mode or pair_future_mode or pair_entry_mode
+                          or pair_peak_mode or pair_dgppo_mode)
         if safety_value_input_mode == 'sigmarl_v120' and not (
                 pair_only_mode
                 and safety_value_recurrent and is_using_safety_value_shadow
@@ -1211,12 +1248,68 @@ class Parameters:
         if safety_value_pooling == 'attention' and not compact_value:
             raise ValueError('Attention Value pooling requires compact inputs')
         self.safety_value_pooling = safety_value_pooling
+        pair_peak_opinion_control = (
+            (safety_value_actor_finetune or joint_frozen_value) and pair_peak_mode and not safety_value_actor_refresh
+            and dgppo_task_mode == 'gated' and dgppo_alpha_source == 'opinion'
+            and nod_actor_opinion_mode == 'online'
+        )
+        geometric_attention_gate = (
+            nod_evidence_gate_mode == 'ppo' and nod_evidence_gate_target == 'attention'
+            and nod_evidence_target == 'geometric' and nod_evidence_mode == 'geometric'
+            and nod_fixed_evidence_mapping and nod_label_mode == 'responsibility'
+            and nod_evidence_gate_sequence_length > 1
+        )
+        if joint_frozen_value and not (
+                safety_training_mode == 'scratch' and nod_training_mode == 'joint'
+                and not (training_init_checkpoint or safety_value_fresh_init or safety_value_actor_finetune
+                         or safety_value_actor_refresh or is_continue_train)
+                and (not is_load_model or is_testing_mode)
+                and safety_control_mode == 'dgppo' and is_using_safety_value_shadow
+                and is_using_safety_constraint and dgppo_opinion_alpha and pair_peak_opinion_control
+                and safety_value_recurrent and safety_value_input_mode == 'sigmarl_v120'
+                and geometric_attention_gate and not (nod_freeze_training or nod_evidence_gate_freeze
+                    or nod_evidence_gate_only_iters or is_prb or is_using_prioritized_marl
+                    or is_using_safety_critic or is_using_deadlock_critic or dgppo_schedule or dgppo_opinion_ramp)
+                and dgppo_weight > 0 and dgppo_penalty_cap is not None
+                and type(safety_barrier_warmup_batches) is int and safety_barrier_warmup_batches >= 0
+                and type(dgppo_ramp_batches) is int and dgppo_ramp_batches > 0
+                and n_iters > safety_barrier_warmup_batches + dgppo_ramp_batches):
+            raise ValueError('Standalone frozen pair Value requires scratch gated DGPPO, trainable local NOD, '
+                             'geometric attention replay and a rollout ramp shorter than the run')
+        self.safety_value_frozen_checkpoint = safety_value_frozen_checkpoint
+        if type(safety_value_actor_finetune) is not bool or (safety_value_actor_finetune and not (
+                safety_training_mode == 'finetune' and nod_training_mode == 'joint'
+                and training_init_checkpoint and not (is_load_model and is_continue_train)
+                and safety_value_input_mode == 'sigmarl_v120' and pair_peak_mode
+                and safety_value_recurrent and not safety_value_fresh_init
+                and ((nod_freeze_training and nod_evidence_gate_mode == 'fixed') or (
+                    geometric_attention_gate and pair_peak_opinion_control and dgppo_opinion_alpha
+                    and (nod_freeze_training or (
+                        nod_variance_supervision == 'evidence_error'
+                        and not (nod_evidence_gate_freeze or nod_evidence_gate_only_iters)))))
+                and not is_using_safety_critic and not is_using_deadlock_critic
+                and (not dgppo_opinion_alpha or pair_peak_opinion_control)
+                and (not is_using_safety_constraint or dgppo_weight > 0)
+                and safety_barrier_warmup_batches == 0
+                and dgppo_ramp_batches == 0 and not dgppo_schedule
+                and dgppo_penalty_cap is not None)):
+            raise ValueError('Safety Value Actor fine-tuning requires a pinned recurrent pair-peak Value, '
+                             'frozen NOD or supervised NOD with trainable shared attention, '
+                             'a bounded penalty and no barrier warmup or ramp. '
+                             'Opinion alpha requires online opinions, a frozen Value and a hard task gate')
+        self.safety_value_actor_finetune = safety_value_actor_finetune
+        if type(safety_value_actor_refresh) is not bool or (safety_value_actor_refresh and not (
+                safety_value_actor_finetune and is_using_safety_constraint and dgppo_task_mode == 'gated')):
+            raise ValueError('Safety Value refresh requires hard-gated Safety Value Actor fine-tuning')
+        self.safety_value_actor_refresh = safety_value_actor_refresh
+        fits_value_only = nod_training_mode == 'value_only' and not is_using_safety_constraint
+        fits_shadow_pair_value = fits_value_only or fits_auxiliary_pair_value
         if safety_value_recurrent and not (
-                compact_value and nod_training_mode == 'value_only'
-                and not is_using_safety_constraint and not dgppo_opinion_alpha
+                compact_value and (fits_shadow_pair_value or safety_value_actor_finetune or joint_frozen_value)
+                and (not dgppo_opinion_alpha or pair_peak_opinion_control)
                 and safety_control_mode == 'dgppo'):
-            raise ValueError('Recurrent Value currently requires compact DGPPO value_only training '
-                             'with Actor safety updates and opinion alpha disabled')
+            raise ValueError('Recurrent Value requires compact DGPPO shadow training '
+                             'or compatible Safety Value Actor fine-tuning')
         self.safety_value_recurrent = safety_value_recurrent
         if not pair_only_mode and safety_value_label_mode not in {'legacy', 'independent_geometry'}:
             raise ValueError('Unknown safety_value_label_mode')
@@ -1224,16 +1317,38 @@ class Parameters:
             raise ValueError('safety_value_label_gap must be finite in [0, 1)')
         if safety_value_label_mode != 'legacy' and not (
                 compact_value and safety_value_recurrent
-                and safety_control_mode == 'dgppo' and nod_training_mode == 'value_only'
-                and nod_freeze_training and not is_using_safety_constraint):
-            raise ValueError('Isolated geometry labels require recurrent compact DGPPO value_only '
-                             'with frozen NOD and no Actor safety updates')
+                and safety_control_mode == 'dgppo'
+                and (nod_freeze_training or joint_frozen_value or joint_nod_finetune
+                     or fits_auxiliary_pair_value)
+                and (fits_shadow_pair_value or safety_value_actor_finetune or joint_frozen_value)):
+            raise ValueError('Isolated geometry labels require recurrent compact DGPPO shadow '
+                             'training or Safety Value Actor fine-tuning')
         if pair_future_mode and safety_value_loss_mode not in {'mse', 'stratified_mse'}:
             raise ValueError('Five-step clearance requires MSE or stratified MSE')
         if pair_entry_mode and safety_value_loss_mode != 'mse':
             raise ValueError('First-entry pair labels require plain MSE')
-        if pair_peak_mode and safety_value_loss_mode != 'mse':
+        if type(safety_value_train_road_head) is not bool or (safety_value_train_road_head and not (
+                pair_peak_mode and safety_value_input_mode == 'sigmarl_v120' and fits_value_only
+                and nod_freeze_training and training_init_checkpoint and not safety_value_fresh_init
+                and not training_init_resume_value_optimizer and not training_init_continue_value_sampling
+                and not safety_value_frozen_checkpoint and safety_value_loss_mode == 'grouped_mse'
+                and not safety_value_route_waypoints)):
+            raise ValueError('Road-head fitting requires an initialized v19 Value-only run with frozen NOD, '
+                             'fresh Adam and grouped MSE')
+        self.safety_value_train_road_head = safety_value_train_road_head
+        if safety_value_road_control is not None and not (
+                type(safety_value_road_control) is bool and safety_value_actor_finetune
+                and not safety_value_actor_refresh and not safety_value_train_road_head
+                and is_using_safety_constraint and dgppo_task_mode == 'gated' and dgppo_weight > 0
+                and not safety_value_opinion_context
+                and not (dgppo_opinion_penalty_gain or dgppo_opinion_warning_margin)):
+            raise ValueError('Road Value control requires frozen Value and a hard DGPPO gate, '
+                             'with opinions restricted to pair alpha')
+        self.safety_value_road_control = safety_value_road_control
+        if pair_peak_mode and not safety_value_train_road_head and safety_value_loss_mode != 'mse':
             raise ValueError('Ten-step pair peaks require plain MSE')
+        if pair_dgppo_mode and safety_value_loss_mode != 'mse':
+            raise ValueError('Pair DGPPO targets require plain MSE')
         if safety_value_label_mode in {'independent_geometry', 'pair_window_1s', 'pair_window_1s_lower_bound'} and (
                 safety_value_loss_mode != 'stratified_mse' or not 0 < safety_value_challenging_fraction < 1):
             raise ValueError('Independent geometry and pair-window labels require stratified loss and mixed starts')
@@ -1253,32 +1368,39 @@ class Parameters:
                 raise ValueError('Independent geometry needs exact mixed-source sequence batches')
         if pair_only_mode and (
                 vehicle_risk_geometry != 'multi_circle' or safety_value_observed_floor_seconds != 0
-                or is_using_action_envelope_training or dgppo_opinion_alpha
+                or is_using_action_envelope_training
+                or (dgppo_opinion_alpha and not pair_peak_opinion_control)
                 or not math.isfinite(dt) or dt <= 0):
             raise ValueError('Observed pair labels require multi-circle geometry and a positive dt, '
-                             'with no observed floor, action envelope or opinion alpha')
+                             'with no observed floor or action envelope. Opinion alpha is supported '
+                             'for frozen pair-peak Value Actor fine-tuning with a hard task gate')
         if pair_window_mode and safety_value_rollout_steps < math.ceil(1.0 / dt):
             raise ValueError('Pair window requires at least one second per rollout')
         if pair_future_mode and safety_value_rollout_steps < 5:
             raise ValueError('Five-step clearance requires at least five transitions per rollout')
         if pair_entry_mode and safety_value_rollout_steps < 10:
             raise ValueError('Ten-step first entry requires at least ten transitions per rollout')
-        if pair_peak_mode and safety_value_rollout_steps < 10:
-            raise ValueError('Ten-step peak requires at least ten transitions per rollout')
+        if (pair_peak_mode or pair_dgppo_mode) and safety_value_rollout_steps < 10:
+            raise ValueError('Peak event sampling requires at least ten transitions per rollout')
         if safety_value_pair_event_sampling and not (pair_future_mode and safety_value_loss_mode == 'mse'):
             raise ValueError('Pair-event sampling requires five-step clearance and plain MSE')
+        if type(safety_value_pair_opposing_hard_negatives) is not bool or (
+                safety_value_pair_opposing_hard_negatives and not (
+                    pair_dgppo_mode and safety_value_rollout_steps >= math.ceil(1.0 / dt))):
+            raise ValueError('Opposing hard negatives require pair DGPPO targets and at least one second per rollout')
         self.safety_value_label_mode = safety_value_label_mode
         self.safety_value_pair_event_sampling = safety_value_pair_event_sampling
+        self.safety_value_pair_opposing_hard_negatives = safety_value_pair_opposing_hard_negatives
         self.safety_value_label_gap = safety_value_label_gap
         if safety_value_fresh_init and not (
                 safety_value_opinion_context and is_using_safety_value_shadow
                 and safety_training_mode == 'finetune' and training_init_checkpoint
                 and nod_freeze_training and safety_barrier_warmup_batches >= 1) and not (
                 compact_value and is_using_safety_value_shadow
-                and training_init_checkpoint and nod_training_mode == 'value_only'
-                and nod_freeze_training and not is_using_safety_constraint):
-            raise ValueError('Fresh Safety Value initialization requires a pinned frozen-NOD '
-                             'fine-tune with a positive Value-only warmup')
+                and training_init_checkpoint and not is_using_safety_constraint
+                and (fits_auxiliary_pair_value or (fits_value_only and nod_freeze_training))):
+            raise ValueError('Fresh Safety Value initialization requires a compatible source '
+                             'checkpoint and a Value-fitting phase before Actor updates')
         self.safety_value_fresh_init = safety_value_fresh_init
         self.dgppo_opinion_ramp = dgppo_opinion_ramp
         self.is_using_safety_value_shadow = is_using_safety_value_shadow
@@ -1342,6 +1464,22 @@ class Parameters:
             raise ValueError("Invalid bounded DGPPO penalty or ramp parameters")
         self.dgppo_penalty_scale = dgppo_penalty_scale
         self.dgppo_penalty_cap = dgppo_penalty_cap
+        if (isinstance(dgppo_opinion_penalty_gain, bool)
+                or not math.isfinite(dgppo_opinion_penalty_gain) or not 0 <= dgppo_opinion_penalty_gain <= 1
+                or (dgppo_opinion_penalty_gain > 0 and (
+                    safety_control_mode != 'dgppo' or not dgppo_nod or dgppo_opinion_alpha
+                    or dgppo_task_mode != 'gated' or dgppo_weight <= 0 or not is_using_safety_constraint
+                    or not is_using_safety_value_shadow))):
+            raise ValueError('Opinion penalty gain must be in [0, 1] and uses fixed-alpha gated DGPPO with local NOD')
+        self.dgppo_opinion_penalty_gain = dgppo_opinion_penalty_gain
+        if (isinstance(dgppo_opinion_warning_margin, bool)
+                or not math.isfinite(dgppo_opinion_warning_margin) or dgppo_opinion_warning_margin < 0
+                or (dgppo_opinion_warning_margin > 0 and (
+                    safety_control_mode != 'dgppo' or not dgppo_nod or dgppo_opinion_alpha
+                    or dgppo_opinion_penalty_gain or dgppo_task_mode != 'gated' or dgppo_weight <= 0
+                    or not is_using_safety_constraint or not is_using_safety_value_shadow))):
+            raise ValueError('Opinion warning margin requires fixed-alpha gated DGPPO with local NOD and no penalty boost')
+        self.dgppo_opinion_warning_margin = dgppo_opinion_warning_margin
         self.dgppo_ramp_batches = dgppo_ramp_batches
         if (not 0 <= dgppo_lambda <= 1 or not math.isfinite(dgppo_alpha) or dgppo_alpha <= 0
                 or not math.isfinite(dgppo_eps) or dgppo_eps < 0
@@ -1444,6 +1582,11 @@ class Parameters:
                 or (is_load_model and is_continue_train)):
             raise ValueError("value_only requires pinned Actor/NOD/Value checkpoints, frozen local NOD "
                              "and shadow DGPPO Value with Actor safety updates disabled; start a new run")
+        if nod_auxiliary_training_iters is not None and (
+                nod_training_mode != "auxiliary_only" or type(nod_auxiliary_training_iters) is not int
+                or not 1 <= nod_auxiliary_training_iters <= n_iters):
+            raise ValueError("NOD auxiliary iterations require auxiliary_only and a budget within the run")
+        self.nod_auxiliary_training_iters = nod_auxiliary_training_iters
         if nod_candidate_init_mode not in {"behavior", "scratch"}:
             raise ValueError("nod_candidate_init_mode must be behavior or scratch")
         if nod_candidate_init_mode == "scratch" and nod_training_mode != "candidate_only":
@@ -1460,6 +1603,10 @@ class Parameters:
         self.nod_training_mode = nod_training_mode
         self.nod_candidate_init_mode = nod_candidate_init_mode
         self.training_init_checkpoint = training_init_checkpoint
+        if training_init_checkpoint_kind not in {"prefix", "best"} or (
+                training_init_checkpoint_kind == "best" and (not training_init_checkpoint or is_load_model)):
+            raise ValueError("Best training initialization requires a source directory for a new run")
+        self.training_init_checkpoint_kind = training_init_checkpoint_kind
         if (not isinstance(training_init_continue_value_sampling, bool)
                 or (training_init_continue_value_sampling and
                     (not training_init_checkpoint or not is_using_safety_value_shadow))):
@@ -1620,11 +1767,22 @@ class Parameters:
         if nod_evidence_gate_mode == "ppo" and not (
             is_using_nod_opinion and is_using_nod_actor
             and nod_observation_mode == "local_kinematics"
-            and nod_evidence_target == "future" and nod_freeze_training
+            and (nod_evidence_target == "future" or geometric_attention_gate)
+            and (nod_freeze_training or joint_frozen_value or joint_nod_finetune)
             and nod_training_mode == "joint" and nod_actor_opinion_mode == "online"
             and not is_using_prioritized_marl and safety_control_mode == "dgppo"
         ):
-            raise ValueError("PPO evidence gate requires frozen future evidence, online local Actor and joint non-prioritized DGPPO control")
+            raise ValueError("PPO evidence gate requires a supported evidence profile, online local Actor and joint non-prioritized DGPPO control")
+        if (type(nod_evidence_gate_freeze) is not bool
+                or (nod_evidence_gate_freeze and (
+                    nod_evidence_gate_mode != "ppo" or nod_evidence_gate_only_iters))):
+            raise ValueError("A frozen PPO evidence gate cannot have a gate-only training phase")
+        if (not math.isfinite(nod_evidence_gate_supervision_weight)
+                or nod_evidence_gate_supervision_weight < 0
+                or (nod_evidence_gate_supervision_weight > 0 and not geometric_attention_gate)):
+            raise ValueError("Responsibility supervision requires geometric attention sequence replay")
+        self.nod_evidence_gate_freeze = nod_evidence_gate_freeze
+        self.nod_evidence_gate_supervision_weight = nod_evidence_gate_supervision_weight
         self.nod_evidence_gate_mode = nod_evidence_gate_mode
         self.nod_evidence_gate_target = nod_evidence_gate_target
         self.nod_evidence_gate_hidden_dim = int(nod_evidence_gate_hidden_dim)
@@ -1636,7 +1794,7 @@ class Parameters:
                 or nod_evidence_gate_only_iters < 0):
             raise ValueError("Gate replay length and gate-only iterations must be nonnegative integers; length >= 1")
         if nod_evidence_gate_sequence_length > 1 or nod_evidence_gate_only_iters > 0:
-            if nod_evidence_gate_mode != "ppo" or safety_training_mode != "finetune":
+            if nod_evidence_gate_mode != "ppo" or not (safety_training_mode == "finetune" or joint_frozen_value):
                 raise ValueError("Staged/sequence evidence gate requires PPO safety fine-tuning")
             if nod_evidence_gate_only_iters >= n_iters - safety_barrier_warmup_batches:
                 raise ValueError("Gate-only phase must leave iterations for joint fine-tuning")
@@ -1658,12 +1816,13 @@ class Parameters:
         if training_checkpoint_preupdate and not (
             ((nod_evidence_gate_mode == "ppo" and nod_evidence_gate_target == "attention")
              or (nod_evidence_gate_mode == "fixed" and dgppo_nod and nod_training_mode == "joint"))
-            and ((nod_freeze_training and safety_training_mode == "finetune")
+            and (joint_frozen_value or ((nod_freeze_training or joint_nod_finetune)
+                                       and safety_training_mode == "finetune")
                  or (safety_value_opinion_context and nod_training_mode == "joint"
                      and safety_training_mode == "scratch"))
             and is_save_intermediate_model and not is_continue_train
         ):
-            raise ValueError("Scored pre-update checkpoints require fresh fixed-NOD or shared-A fine-tuning with intermediate saving")
+            raise ValueError("Scored pre-update checkpoints require a compatible fine-tuning profile with intermediate saving")
         if training_checkpoint_interval and not training_checkpoint_preupdate:
             raise ValueError("Periodic scored checkpoints require pre-update checkpoint alignment")
         self.training_checkpoint_preupdate = training_checkpoint_preupdate
@@ -2146,6 +2305,25 @@ def find_the_highest_reward_among_all_models(path):
     return highest_reward
 
 
+def save_training_curve(path, rewards, collision_rates):
+    fig, axes = plt.subplots(nrows=2, ncols=1, figsize=(7.0, 6.0))
+
+    axes[0].plot(rewards)
+    axes[0].set_xlabel("Iterations")
+    axes[0].set_ylabel("Episode mean reward")
+
+    if collision_rates is not None:
+        axes[1].plot(collision_rates)
+        axes[1].set_xlabel("Iterations")
+        axes[1].set_ylabel("Total collision rate")
+    else:
+        axes[1].set_visible(False)
+
+    fig.tight_layout()
+    fig.savefig(path, format="pdf", bbox_inches="tight")
+    plt.close(fig)
+
+
 def save(
     parameters: Parameters,
     save_data: SaveData,
@@ -2185,24 +2363,8 @@ def save(
     #     data = json.load(file)
     #     loaded_parameters = Parameters.from_dict(data)
 
-    fig, axes = plt.subplots(nrows=2, ncols=1, figsize=(7.0, 6.0))
-
-    axes[0].plot(save_data.episode_reward_mean_list)
-    axes[0].set_xlabel("Iterations")
-    axes[0].set_ylabel("Episode mean reward")
-
-    collision_total_rate_list = getattr(save_data, "collision_total_rate_list", None)
-    if collision_total_rate_list is not None:
-        axes[1].plot(collision_total_rate_list)
-        axes[1].set_xlabel("Iterations")
-        axes[1].set_ylabel("Total collision rate")
-    else:
-        axes[1].set_visible(False)
-
-    fig.tight_layout()
-    fig.savefig(PATH_FIG, format="pdf", bbox_inches="tight")
-    plt.close(fig)
-    # plt.savefig(PATH_FIG, format="pdf")
+    save_training_curve(PATH_FIG, save_data.episode_reward_mean_list,
+                        save_data.collision_total_rate_list)
 
     # Save models
     if (policy != None) & (critic != None):

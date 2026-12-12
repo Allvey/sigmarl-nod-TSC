@@ -33,6 +33,44 @@ def test_task_only_restores_original_cbf_training_configuration():
     assert not task.is_using_safety_value_shadow and not task.is_using_safety_constraint
 
 
+def test_v19_cbf_three_stage_configuration():
+    directory = Path('configs/current/v19_cbf_three_stage')
+    task, auxiliary, control = (
+        Parameters.from_json(directory / name) for name in (
+            '01_cbf_ppo.json', '02_nod_pair_value.json', '03_actor_gated.json'
+        )
+    )
+    original = Parameters.from_json('configs/current/ppo_cbf_vehicle.json').to_dict()
+    assert {key for key, value in task.to_dict().items() if value != original[key]} == {'where_to_save'}
+    assert (task.n_iters, auxiliary.n_iters, control.n_iters) == (250, 500, 60)
+    assert auxiliary.training_init_checkpoint == task.where_to_save
+    assert auxiliary.training_init_checkpoint_kind == 'best'
+    assert auxiliary.nod_training_mode == 'auxiliary_only' and not auxiliary.nod_freeze_training
+    assert auxiliary.nod_auxiliary_training_iters == 30
+    assert auxiliary.safety_value_fresh_init and not auxiliary.is_using_safety_constraint
+    assert auxiliary.safety_value_lr == 3e-4 and auxiliary.safety_value_lr_min is None
+    assert control.training_init_checkpoint == auxiliary.where_to_save + 'final'
+    assert control.nod_freeze_training and control.safety_value_actor_finetune
+    assert control.is_using_safety_constraint and control.dgppo_task_mode == 'gated'
+    assert control.dgppo_alpha == 10 and not control.dgppo_opinion_alpha
+    auxiliary_value, control_value = (
+        SafetyValueManager(p, 4, ('agents', 'observation')) for p in (auxiliary, control)
+    )
+    assert auxiliary_value.contract == control_value.contract
+    assert auxiliary_value.loss_contract == control_value.loss_contract
+
+    adaptive = Parameters.from_json(directory / '03_actor_gated_opinion_alpha.json')
+    fixed_config = control.to_dict()
+    assert {key for key, value in adaptive.to_dict().items() if value != fixed_config[key]} == {
+        'dgppo_opinion_alpha', 'dgppo_opinion_max_variance', 'where_to_save',
+    }
+    assert adaptive.dgppo_opinion_alpha and adaptive.dgppo_alpha_source == 'opinion'
+    assert adaptive.dgppo_opinion_max_variance == 1.0
+    adaptive_value = SafetyValueManager(adaptive, 4, ('agents', 'observation'))
+    assert adaptive_value.contract == control_value.contract
+    assert adaptive_value.loss_contract == control_value.loss_contract
+
+
 def test_two_stages_and_compatible_value_contracts(tmp_path):
     a = Parameters.from_json(CONFIG+'01_auxiliary.json')
     b = Parameters.from_json(CONFIG+'02_control.json')

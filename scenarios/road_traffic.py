@@ -3908,8 +3908,7 @@ class ScenarioRoadTraffic(BaseScenario):
             x = max(10, self.viewer_size[0] - panel_width)
             font_size = 9 if self.compact_hud else 12
             spacing = 15 if self.compact_hud else 22
-            if self.compact_hud:
-                lines = overlay_text_rows(lines, panel_width - 12, font_size)
+            lines = overlay_text_rows(lines, panel_width - 12, font_size)
             for row, text in enumerate(lines):
                 geom = rendering.TextLine(
                     text=text, x=x, y=self.viewer_size[1] - 24 - row * spacing,

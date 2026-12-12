@@ -3,6 +3,9 @@ from types import SimpleNamespace
 import torch
 from tensordict import TensorDict
 
+from utilities.helper_training import Parameters
+from utilities.nod_marl.interaction import CONFLICT_VALID, NOD_PAIR_FEATURE_DIM, VISIBLE
+from utilities.nod_marl.policy import NODActorInputModule
 from utilities.nod_marl.trainer import NODOpinionManager
 
 
@@ -50,6 +53,53 @@ def test_auxiliary_update_does_not_change_an_unrelated_actor():
     assert metrics["curvature_min"] > 0
     for key, value in actor.state_dict().items():
         assert torch.equal(value, actor_before[key])
+
+
+def test_v19_joint_finetune_supervision_updates_core_without_changing_actor_attention():
+    parameters = Parameters.from_json(
+        "configs/current/policy_rollout_safety/34_v19_pair_joint_nod_120.json"
+    )
+    assert Parameters.from_dict(parameters.to_dict()).to_dict() == parameters.to_dict()
+    assert parameters.safety_value_actor_finetune and not parameters.nod_freeze_training
+    assert parameters.dgppo_opinion_alpha and not parameters.safety_value_actor_refresh
+    manager = NODOpinionManager(parameters)
+    actor_input = NODActorInputModule(
+        observation_key=("agents", "observation"),
+        base_observation_dim=32, action_dim=2, message_dim=32, message_hidden_dim=64,
+        nod_manager=manager, evidence_gate_mode=parameters.nod_evidence_gate_mode,
+        evidence_gate_target=parameters.nod_evidence_gate_target,
+        evidence_gate_sequence_length=parameters.nod_evidence_gate_sequence_length,
+    )
+
+    steps = parameters.nod_counterfactual_horizon + 5
+    pair_shape = (1, steps, 2, 1)
+    features = torch.zeros(*pair_shape, NOD_PAIR_FEATURE_DIM)
+    features[..., VISIBLE] = features[..., CONFLICT_VALID] = 1.
+    positions = torch.zeros(1, steps, 2, 2)
+    positions[..., 1, 0] = 0.45 - 0.025 * torch.arange(steps).clamp(max=2)
+    velocities = torch.zeros_like(positions)
+    velocities[:, :2, 1, 0] = -0.5
+    info = {
+        "nod_pair_features": features,
+        "nod_edge_mask": torch.ones(pair_shape, dtype=torch.bool),
+        "nod_neighbor_indices": torch.tensor([1, 0]).reshape(1, 1, 2, 1).expand(pair_shape),
+        "nod_ego_generation": torch.ones(pair_shape[:-1], dtype=torch.long),
+        "nod_neighbor_generation": torch.ones(pair_shape, dtype=torch.long),
+        "nod_world_pos": positions,
+        "nod_world_vel": velocities,
+        "nod_world_yaw": torch.zeros(pair_shape[:-1]),
+    }
+    rollout = TensorDict({("agents", "info", name): value for name, value in info.items()},
+                         batch_size=(1, steps))
+    core_before = {name: value.clone() for name, value in manager.model.state_dict().items()}
+    actor_before = {name: value.clone() for name, value in actor_input.state_dict().items()}
+
+    assert manager.train_on_rollout(rollout)["optimizer_updates"] > 0
+
+    core_after = manager.model.state_dict()
+    for name in ("history.weight_ih", "likelihood_head.2.weight", "raw_risk_weights"):
+        assert not torch.equal(core_before[name], core_after[name])
+    torch.testing.assert_close(actor_input.state_dict(), actor_before, atol=0, rtol=0)
 
 
 def test_manager_initialization_does_not_advance_global_rng():

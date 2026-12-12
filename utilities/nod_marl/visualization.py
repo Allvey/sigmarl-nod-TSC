@@ -5,8 +5,32 @@ from .barrier import aligned_opinions
 from .dgppo import opinion_alpha, safety_ramp
 
 
+class RecurrentValueOverlay:
+    """One causal Value carry per rendered rollout, isolated from the policy."""
+
+    def __init__(self):
+        self.hidden = self.previous_generation = self.previous_done = None
+
+    @torch.no_grad()
+    def predict(self, model, snapshot, state):
+        node, edge, pooled = model.encode(state)
+        generation = state['ego_gen'][..., 0]
+        if self.hidden is None:
+            self.hidden = torch.zeros_like(node)
+            reset = torch.ones_like(generation, dtype=torch.bool)
+        else:
+            reset = (generation != self.previous_generation) | self.previous_done[:, None]
+        self.hidden = model.recurrent_step(node, pooled, self.hidden, reset)
+        self.previous_generation = generation.clone()
+        done = snapshot.get(('next', 'done'), default=None)
+        self.previous_done = (done.bool().reshape(node.shape[0], -1).any(-1)
+                              if done is not None else reset.new_zeros(node.shape[0]))
+        return model.readout(node, edge, self.hidden)
+
+
 @torch.no_grad()
-def opinion_alpha_lines(td, manager, *, agent_index=0, env_index=0, decision_time=None):
+def opinion_alpha_lines(td, manager, *, agent_index=0, env_index=0, decision_time=None,
+                        recurrent_value=None):
     """Screen text for a pre-action snapshot; never advance NOD or select actions.
 
     Alpha is the coefficient the training rule would use with the loaded Value,
@@ -24,17 +48,22 @@ def opinion_alpha_lines(td, manager, *, agent_index=0, env_index=0, decision_tim
     n = state['g'].shape[-2]
     if not 0 <= agent_index < n:
         return lines + [f"Agent index must be in 0..{n - 1}"]
-    neighbors = state['valid'][0, agent_index, :n].nonzero().flatten().tolist()
-    if not neighbors:
-        return lines + ["No visible NOD neighbors"]
-    available, opinions = aligned_opinions(snapshot, state)
     p = manager.parameters
     opinion_mode = getattr(p, 'dgppo_opinion_alpha', False)
     value_ready = (manager.enabled and manager.model is not None
                    and manager.last_load_info.startswith('loaded'))
     coefficients = details = value = None
-    if opinion_mode and value_ready:
-        value = manager.model(state)
+    if value_ready and (opinion_mode or getattr(p, 'safety_value_opinion_context', False)):
+        if getattr(manager, 'recurrent', False):
+            if recurrent_value is not None:
+                value = recurrent_value.predict(manager.model, snapshot, state)
+        else:
+            value = manager.model(state)
+    neighbors = state['valid'][0, agent_index, :n].nonzero().flatten().tolist()
+    if not neighbors:
+        return lines + ["No visible NOD neighbors"]
+    available, opinions = aligned_opinions(snapshot, state)
+    if opinion_mode and value is not None:
         span = p.dgppo_alpha_span * (safety_ramp(manager) if getattr(p, 'dgppo_opinion_ramp', False) else 1.)
         coefficients, details = opinion_alpha(
             snapshot, state, value, alpha=p.dgppo_alpha, span=span,
@@ -46,8 +75,8 @@ def opinion_alpha_lines(td, manager, *, agent_index=0, env_index=0, decision_tim
         z = f"{float(opinions[0, agent_index, j]):+.3f}" if known else "N/A"
         if not opinion_mode:
             alpha, reason = f"{p.dgppo_alpha:.2f}", "fixed mode"
-        elif not value_ready:
-            alpha, reason = "N/A", "Value unavailable"
+        elif value is None:
+            alpha, reason = "N/A", "Value history unavailable" if value_ready else "Value unavailable"
         else:
             alpha = f"{float(coefficients[0, agent_index, j]):.2f}"
             if not torch.isfinite(value[0, agent_index, j]):
@@ -88,9 +117,7 @@ def opinion_alpha_lines(td, manager, *, agent_index=0, env_index=0, decision_tim
                 suffix = ("  A_RL=N/A" if getattr(p, "nod_evidence_gate_target", "evidence") == "attention"
                           else "  beta=N/A")
         lines.append(f"A{agent_index + 1} -> A{j + 1}  z={z}  alpha={alpha}  [{reason}]" + suffix)
-    if getattr(p, 'safety_value_opinion_context', False) and value_ready:
-        if value is None:
-            value = manager.model(state)
+    if getattr(p, 'safety_value_opinion_context', False) and value is not None:
         lines.append(f"Physical road: g={float(state['g'][0, agent_index, -2]):+.3f}"
                      f"  V={float(value[0, agent_index, -2]):+.3f}")
     return lines

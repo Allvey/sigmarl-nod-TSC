@@ -27,6 +27,9 @@ PAIR_ENTRY_HORIZON_STEPS = 10
 PAIR_ENTRY_PRECEDING_STEPS = 5
 PAIR_PEAK_HORIZON_STEPS = 10
 PAIR_PEAK_SAMPLE_RATIO = (3, 3, 2)
+PAIR_OPPOSING_WINDOW_SECONDS = 1.0
+PAIR_OPPOSING_HEADING_DEG = 120
+PAIR_OPPOSING_HARD_NEGATIVE_FRACTION = 0.75
 
 
 def geometry_labels(g, gap):
@@ -435,15 +438,54 @@ def peak_pair_samples(current, following, done, target, valid, first_hit, links,
     return warnings, matched, near_safe, ordinary_safe
 
 
-def sample_peak_pair_anchors(pools, generator):
+def opposing_pair_headings(yaw):
+    return (yaw.unsqueeze(-1) - yaw.unsqueeze(-2)).cos() < math.cos(
+        math.radians(PAIR_OPPOSING_HEADING_DEG))
+
+
+@torch.no_grad()
+def matched_opposing_safe_anchors(current, following, done, target, warnings, near_safe, yaw,
+                                  horizon_steps, clearance_tolerance):
+    """Mark observed safe encounters whose starting clearance matches a warning."""
+    result = torch.zeros_like(current['valid'])
+    if not len(warnings) or not len(near_safe):
+        return result
+    _, complete, hits, _, _ = pair_peak_targets(current, following, done, horizon_steps)
+    safe = near_safe.to(target.device)
+    env, frame, ego, other = safe.unbind(1)
+    indices = (env, frame, ego, other)
+    eligible = (complete[indices] & (hits[indices] < 0) & (target[indices] <= 0)
+                & opposing_pair_headings(yaw)[indices])
+
+    # g is signed scaled clearance, so differences are independent of the buffer.
+    g = current['g']
+    warning_g = g[tuple(warnings.to(g.device).T)].sort().values
+    safe_g = g[indices]
+    right = torch.searchsorted(warning_g, safe_g)
+    left_g = warning_g[(right - 1).clamp_min(0)]
+    right_g = warning_g[right.clamp_max(len(warning_g) - 1)]
+    distance = torch.minimum((safe_g - left_g).abs(), (safe_g - right_g).abs())
+    result[indices] = eligible & (distance <= clearance_tolerance)
+    return result
+
+
+def sample_peak_pair_anchors(pools, generator, *, opposing_near_safe=None):
     """Use 3:3:2 when available, with no duplicated anchors or dropped warnings."""
     warnings, matched, near_safe, ordinary_safe = (
         pool[torch.randperm(len(pool), generator=generator)] for pool in pools)
     matched = matched[:len(warnings)]
     conflict_count = len(warnings) + len(matched)
     safe_count = (conflict_count + 1) // 3  # Nearest integer to one safe per three conflict anchors.
-    near_count = min(len(near_safe), max((safe_count + 1) // 2, safe_count - len(ordinary_safe)))
-    independent = torch.cat((near_safe[:near_count], ordinary_safe[:safe_count - near_count]))
+    reserved = near_safe[:0]
+    if opposing_near_safe is not None:
+        priority = opposing_near_safe[tuple(near_safe.T)]
+        reserve_count = round(PAIR_OPPOSING_HARD_NEGATIVE_FRACTION * safe_count)
+        reserve_mask = priority & (priority.long().cumsum(0) <= reserve_count)
+        reserved, near_safe = near_safe[reserve_mask], near_safe[~reserve_mask]
+    remaining = safe_count - len(reserved)
+    near_count = min(len(near_safe), max(0, (safe_count + 1) // 2 - len(reserved),
+                                        remaining - len(ordinary_safe)))
+    independent = torch.cat((reserved, near_safe[:near_count], ordinary_safe[:remaining - near_count]))
     return warnings, matched, independent
 
 
@@ -617,15 +659,18 @@ class PairSafetyValue(nn.Module):
             local = torch.cat((local, torch.zeros_like(local)), -1)
         return torch.cat([pair_value, local], -1)
 
+    def recurrent_step(self, node, pooled, hidden, reset):
+        hidden = torch.where(reset.unsqueeze(-1), 0., hidden)
+        inputs = torch.cat((node, pooled), -1)
+        return self.gru(inputs.flatten(0, 1), hidden.flatten(0, 1)).reshape_as(hidden)
+
     def recurrent_sequence(self, node, pooled, reset):
         if node.ndim != 4 or reset.shape != node.shape[:-1]:
             raise ValueError('Recurrent Value needs complete [env,time,agent] sequences and reset masks')
         hidden = node.new_zeros(node.shape[0], node.shape[2], node.shape[-1])
         history = []
         for t in range(node.shape[1]):
-            hidden = torch.where(reset[:, t].unsqueeze(-1), 0., hidden)
-            inputs = torch.cat((node[:, t], pooled[:, t]), -1)
-            hidden = self.gru(inputs.flatten(0, 1), hidden.flatten(0, 1)).reshape_as(hidden)
+            hidden = self.recurrent_step(node[:, t], pooled[:, t], hidden, reset[:, t])
             history.append(hidden)
         return torch.stack(history, 1)
 
@@ -672,6 +717,9 @@ class SafetyStartBuffer:
         p = parameters
         self.lookback = p.safety_value_start_lookback
         self.successful_interactions = p.safety_value_successful_interactions
+        self.road_only = getattr(p, 'safety_value_train_road_head', False)
+        if self.road_only:
+            self.successful_interactions = False
         self.ttc_limit = p.nod_ttc_limit
         from .vehicle_geometry import geometry_options
         self.resolution_distance = geometry_options(p)["length"] / 2
@@ -679,10 +727,11 @@ class SafetyStartBuffer:
                  if p.safety_value_challenging_fraction else 0)
         self.normal_envs = max(1, p.safety_value_num_envs - count)
         self.active = torch.zeros(p.safety_value_num_envs, device=p.device, dtype=torch.bool)
+        pool_names = ("collision", "road", "resolved") if self.successful_interactions else ("collision", "road")
+        if self.road_only:
+            pool_names = ("road",)
         self.pools = {name: InitialStateBuffer(buffer=torch.zeros(
-            p.safety_value_start_buffer_size, p.n_agents, 9, device=p.device))
-            for name in (("collision", "road", "resolved") if self.successful_interactions
-                         else ("collision", "road"))}
+            p.safety_value_start_buffer_size, p.n_agents, 9, device=p.device)) for name in pool_names}
         self.contract = dict(version=1, scenario=p.scenario_type, agents=p.n_agents,
                              dt=p.dt, lookback=self.lookback, capacity=p.safety_value_start_buffer_size,
                              scenario_probabilities=list(p.cpm_scenario_probabilities))
@@ -691,6 +740,8 @@ class SafetyStartBuffer:
                                  resolution_distance=self.resolution_distance,
                                  geometry=geometry_options(p),
                                  success_window_steps=self.lookback)
+        if self.road_only:
+            self.contract['hazards'] = list(pool_names)
 
     def sample(self, env_index):
         self.active[env_index] = False
@@ -714,6 +765,8 @@ class SafetyStartBuffer:
                        road=(nxt["safety_margins"][..., 1] > 0).any(-1))
         metrics = {}
         for name, hazard in hazards.items():
+            if name not in self.pools:
+                continue
             added, seen = 0, set()
             for env, t in hazard.nonzero().tolist():
                 episode = (env, *gen[env, t].reshape(-1).tolist())
@@ -807,6 +860,10 @@ class SafetyValueManager:
 
     def __init__(self, parameters, observation_dim, observation_key):
         self.enabled = bool(getattr(parameters, "is_using_safety_value_shadow", False))
+        self.frozen_for_actor = (
+            bool(getattr(parameters, "safety_value_frozen_checkpoint", None))
+            or (parameters.safety_value_actor_finetune and not parameters.safety_value_actor_refresh)
+        )
         self.parameters, self.observation_key = parameters, observation_key
         self.dgppo = parameters.safety_control_mode == "dgppo"
         self.input_mode = parameters.safety_value_input_mode
@@ -824,10 +881,17 @@ class SafetyValueManager:
                                  if parameters.safety_value_label_mode == 'pair_first_entry_10step' else 0)
         self.pair_peak_steps = (PAIR_PEAK_HORIZON_STEPS
                                 if parameters.safety_value_label_mode == 'pair_peak_10step' else 0)
+        self.pair_dgppo_lambda = parameters.safety_value_label_mode == 'pair_dgppo_lambda'
+        self.train_road_head = parameters.safety_value_train_road_head
+        self.road_control = parameters.safety_value_road_control
+        self.pair_peak_sampling = not self.train_road_head and bool(self.pair_peak_steps or self.pair_dgppo_lambda)
+        self.pair_opposing_hard_negatives = parameters.safety_value_pair_opposing_hard_negatives
         self.pair_observed_steps = self.pair_future_steps or self.pair_entry_steps or self.pair_peak_steps
         self.pair_event_sampling = parameters.safety_value_pair_event_sampling
-        self.pair_only = bool(self.pair_window_steps or self.pair_observed_steps)
+        self.pair_only = bool(self.pair_window_steps or self.pair_observed_steps or self.pair_dgppo_lambda)
         self.metric_heads = VALUE_HEADS[:1] if self.pair_only else VALUE_HEADS
+        if self.train_road_head:
+            self.metric_heads = VALUE_HEADS[1:2]
         from .opinion import NODOpinionModel
         self.opinion_context_dim = (parameters.nod_hidden_dim + NODOpinionModel.risk_dim + 2
                                    if parameters.safety_value_opinion_context else 0)
@@ -961,12 +1025,30 @@ class SafetyValueManager:
                         opinion_max_variance=parameters.dgppo_opinion_max_variance,
                         opinion_min_ttc=parameters.dgppo_opinion_min_ttc,
                         guard_fallback="fixed_alpha_missing_unreliable_or_imminent")
+            if parameters.dgppo_opinion_penalty_gain:
+                self.barrier_contract.update(
+                    opinion_penalty_gain=parameters.dgppo_opinion_penalty_gain,
+                    opinion_penalty_rule="boost_bounded_safe_side_pair_violation_before_max",
+                    opinion_deadzone=parameters.dgppo_opinion_deadzone,
+                    opinion_max_variance=parameters.dgppo_opinion_max_variance,
+                    opinion_min_ttc=parameters.dgppo_opinion_min_ttc)
+            if parameters.dgppo_opinion_warning_margin:
+                self.barrier_contract.update(
+                    opinion_warning_margin=parameters.dgppo_opinion_warning_margin,
+                    opinion_warning_rule="shift_safe_side_pair_penalty_hinge_with_negative_opinion",
+                    opinion_deadzone=parameters.dgppo_opinion_deadzone,
+                    opinion_max_variance=parameters.dgppo_opinion_max_variance,
+                    opinion_min_ttc=parameters.dgppo_opinion_min_ttc)
         if parameters.safety_training_mode == 'finetune':
             self.barrier_contract.update(safety_training_mode='finetune',
                                          actor_warmup=('frozen_until_value_fit_batches'
                                              if parameters.is_using_safety_constraint else 'none_shadow_only'),
                                          finetune_lr=parameters.safety_finetune_lr,
                                          target_kl=parameters.safety_finetune_target_kl)
+            if parameters.safety_finetune_fixed_ppo_updates:
+                self.barrier_contract.update(
+                    fixed_ppo_updates=parameters.safety_finetune_fixed_ppo_updates,
+                    kl_limit_mode="monitor")
         if getattr(parameters, "nod_evidence_gate_mode", "fixed") == "ppo":
             self.barrier_contract.update(
                 evidence_gate="ppo_bounded_logit_residual_one_step_replay",
@@ -986,6 +1068,14 @@ class SafetyValueManager:
                 self.barrier_contract.update(
                     control_weight_target="unified_attention",
                     attention_rule="same_ppo_A_in_self_amplification_evidence_and_actor_context",
+                )
+            if parameters.nod_evidence_target == "geometric":
+                self.barrier_contract.update(
+                    predictor=("geometric_evidence_with_supervised_history_and_variance"
+                               if not parameters.nod_freeze_training
+                               else "geometric_evidence_with_frozen_history_and_variance"),
+                    attention_frozen=parameters.nod_evidence_gate_freeze,
+                    responsibility_supervision_weight=parameters.nod_evidence_gate_supervision_weight,
                 )
         self.model = self.target = self.optimizer = None
         compact_dimensions = None
@@ -1088,10 +1178,30 @@ class SafetyValueManager:
         if self.pair_peak_steps:
             self.contract.update(target='observed_pair_successor_peak',
                                  truncated_positive='max_risk_observed_before_cut')
+        if self.train_road_head or self.road_control is not None:
+            self.contract['road_head'] = dict(
+                target='observed_road_successor_peak', horizon_steps=self.pair_peak_steps,
+                margin=parameters.safety_boundary_margin, scale=parameters.safety_road_scale,
+                truncated_positive='max_risk_observed_before_cut')
+        if self.road_control is not None:
+            self.barrier_contract['road_head_active'] = self.road_control
+        if self.pair_dgppo_lambda:
+            self.contract.update(target='max_lambda_own_pair', heads='pair_clearance',
+                                 label_transform='scaled_signed_clearance',
+                                 reserved_local_slots='invalid_road_and_collision')
+            self.loss_contract.update(sample_horizon_steps=PAIR_PEAK_HORIZON_STEPS)
+        if self.pair_peak_sampling:
             self.loss_contract.update(sequence_batches='whole_history_peak_pair_anchors',
                                       pair_event_ratio=list(PAIR_PEAK_SAMPLE_RATIO),
                                       preceding_steps=PAIR_ENTRY_PRECEDING_STEPS,
                                       near_margin_m=PAIR_EVENT_NEAR_MARGIN_M)
+        if self.pair_opposing_hard_negatives:
+            self.loss_contract['opposing_hard_negatives'] = dict(
+                safe_window_seconds=PAIR_OPPOSING_WINDOW_SECONDS,
+                heading_difference_min_deg=PAIR_OPPOSING_HEADING_DEG,
+                starting_clearance_tolerance_m=PAIR_EVENT_NEAR_MARGIN_M,
+                independent_safe_priority_fraction=PAIR_OPPOSING_HARD_NEGATIVE_FRACTION,
+            )
         if self.pair_event_sampling:
             self.loss_contract.update(sequence_batches='whole_history_sampled_pair_anchors',
                                       pair_event_ratio=[1, 1, 2], near_margin_m=PAIR_EVENT_NEAR_MARGIN_M,
@@ -1121,8 +1231,19 @@ class SafetyValueManager:
                                         compact_dimensions=compact_dimensions,
                                         include_collision=not (self.independent_geometry or
                                                                self.pair_only)).to(parameters.device)
-        if self.pair_only:
+        if self.train_road_head:
+            self.model.requires_grad_(False)
+            self.model.local_head.requires_grad_(True)
+        elif self.pair_only:
             self.model.local_head.requires_grad_(False)
+        if self.frozen_for_actor:
+            self.model.requires_grad_(False).eval()
+            self.barrier_contract.update(value_frozen=True, actor_warmup='none_frozen_value')
+            if getattr(parameters, "safety_value_frozen_checkpoint", None):
+                self.barrier_contract.update(actor_warmup='task_ppo_only', ramp_counter='actor_rollouts')
+        elif parameters.safety_value_actor_refresh:
+            self.barrier_contract.update(value_frozen=False, actor_warmup='none_pretrained_value',
+                                         value_update='post_ppo_fit_on_pre_ppo_deterministic_rollout')
         self.target = None if self.dgppo else copy.deepcopy(self.model).requires_grad_(False).eval()
         self.optimizer = torch.optim.Adam(self.model.parameters(), lr=parameters.safety_value_lr)
         self.generator = torch.Generator(device="cpu").manual_seed(int(parameters.seed or 0) ^ 0x38564F50)
@@ -1133,7 +1254,7 @@ class SafetyValueManager:
                            local_sensing_range=self.parameters.nod_sensing_range if self.dgppo else None,
                            geometry=geometry_options(self.parameters),
                            opinion_context_dim=self.opinion_context_dim,
-                           clip_pair_clearance=not self.pair_observed_steps)
+                           clip_pair_clearance=not (self.pair_observed_steps or self.pair_dgppo_lambda))
         if self.input_mode == 'sigmarl_v120':
             info = td.get(('agents', 'info'))
             state['node'] = info.get('sigmarl_value_node').detach()
@@ -1158,9 +1279,14 @@ class SafetyValueManager:
             state['g'] = geometry_labels(state['g'], self.parameters.safety_value_label_gap)
             state['valid'] = state['valid'].clone()
             state['valid'][..., -1] = False
-        if self.pair_only:
+        if self.train_road_head:
+            state['valid'] = torch.zeros_like(state['valid'])
+            state['valid'][..., -2] = True
+        elif self.pair_only:
             state['valid'] = state['valid'].clone()
-            state['valid'][..., -2:] = False
+            state['valid'][..., -1] = False
+            if not self.road_control:
+                state['valid'][..., -2] = False
         return state
 
     def transition_values(self, current, following, done):
@@ -1174,6 +1300,8 @@ class SafetyValueManager:
     def train_on_rollout(self, td):
         if not self.enabled:
             return {}
+        if self.frozen_for_actor:
+            return {"enabled": 1.0, "training_frozen": 1.0}
         p = self.parameters
         if p.safety_value_lr_min is not None:
             # Count collected rollouts even when no eligible collision window is fitted.
@@ -1203,12 +1331,17 @@ class SafetyValueManager:
         next_value = None
         lower_bound_mask = None
         with torch.no_grad():
+            if self.pair_peak_sampling or self.train_road_head:
+                sample_peak, sample_valid, first_hit, links, sample_steps = pair_peak_targets(
+                    current, following, done, PAIR_PEAK_HORIZON_STEPS)
             if self.pair_peak_steps:
                 before = self.model(current)
-                y, valid, first_hit, links, steps = pair_peak_targets(current, following, done, self.pair_peak_steps)
+                y, valid, steps = sample_peak, sample_valid, sample_steps
                 observed = y
-                floor_metrics.update(pair_peak_seconds=self.pair_peak_steps * self.parameters.dt,
-                                     pair_peak_truncated_positive_count=float((valid & (steps < self.pair_peak_steps)).sum()))
+                head = 'road' if self.train_road_head else 'pair'
+                floor_metrics[f'{head}_peak_seconds'] = self.pair_peak_steps * self.parameters.dt
+                floor_metrics[f'{head}_peak_truncated_positive_count'] = float(
+                    (valid & (steps < self.pair_peak_steps)).sum())
             elif self.pair_entry_steps:
                 before = self.model(current)
                 y, valid, first_hit, links = pair_first_entry_targets(current, following, done, self.pair_entry_steps)
@@ -1244,11 +1377,11 @@ class SafetyValueManager:
             else:
                 before = self.model(current)
                 next_value = (self.model if self.dgppo else self.target)(following)
-            if not self.pair_only and self.dgppo:
+            if self.dgppo and (not self.pair_only or self.pair_dgppo_lambda):
                 from .dgppo import dgppo_targets
                 y, valid, observed, steps = dgppo_targets(
                     current, following, next_value, done, gamma, self.parameters.dgppo_lambda,
-                    independent=self.independent_geometry)
+                    independent=self.independent_geometry or self.pair_dgppo_lambda)
                 if self.observed_floor_steps:
                     floor, window_steps = observed_risk_window(
                         current, following, valid, done, gamma, self.observed_floor_steps)
@@ -1290,7 +1423,7 @@ class SafetyValueManager:
         normal = td.get("safety_normal_env", default=None)
         if self.stratified_mse and normal is None:
             raise ValueError("Stratified Value loss requires independent sampler start-source masks")
-        if normal is not None and (not self.pair_observed_steps or self.stratified_mse):
+        if normal is not None and (not self.pair_observed_steps or self.stratified_mse or self.train_road_head):
             for name, selection in (("normal", normal), ("challenge", ~normal)):
                 group_valid = valid & selection[..., None, None]
                 metrics.update({name + "_" + k: v for k, v in value_head_metrics(
@@ -1304,10 +1437,11 @@ class SafetyValueManager:
         metrics["balanced_loss"] = float(balanced)
         metrics["grouped_mse"] = float(self.grouped_mse)
         metrics["stratified_mse"] = float(self.stratified_mse)
-        if self.dgppo and not self.pair_only:
+        if self.dgppo and (not self.pair_only or self.pair_dgppo_lambda):
             metrics["dgppo_target"] = 1.
-        for (name, _), weight in zip(self.metric_heads, positive_weights):
-            metrics[name + "_positive_class_weight"] = weight if balanced else 1.
+        for head, weight in zip(VALUE_HEADS, positive_weights):
+            if head in self.metric_heads:
+                metrics[head[0] + "_positive_class_weight"] = weight if balanced else 1.
         if valid.any():
             metrics.update(value_mean=float(before[valid].mean()),
                            value_zero_ratio=float((before[valid].abs() < 1e-3).float().mean()),
@@ -1315,7 +1449,10 @@ class SafetyValueManager:
                            observed_steps_mean=float(steps[valid].float().mean()))
             if next_value is not None:
                 metrics["next_value_delta_abs"] = float((next_value - before)[valid].abs().mean())
-            if self.pair_observed_steps:
+            if self.train_road_head:
+                metrics['road_peak_mae'] = metrics['prefit_target_mae']
+                metrics['road_persistence_mae'] = float((current['g'][valid] - y[valid]).abs().mean())
+            elif self.pair_observed_steps:
                 scale = self.parameters.vehicle_risk_scale
                 metrics['pair_future_mae_m'] = metrics['prefit_target_mae'] * scale
                 metrics['pair_persistence_mae_m'] = float((current['g'][valid] - y[valid]).abs().mean()) * scale
@@ -1335,11 +1472,21 @@ class SafetyValueManager:
         use_event_batches = False
         fitted_pairs = fitted_early = fitted_near = 0
         peak_counts = [0, 0, 0]
-        if self.pair_peak_steps:
-            peak_pools = peak_pair_samples(current, following, done, y, valid, first_hit, links,
-                PAIR_EVENT_NEAR_MARGIN_M / self.parameters.vehicle_risk_scale, self.generator)
+        opposing_near_safe = None
+        opposing_fit_count = 0
+        if self.pair_peak_sampling:
+            # The v19 window selects frames. The multi-step target supplies their regression labels.
+            near_margin = PAIR_EVENT_NEAR_MARGIN_M / p.vehicle_risk_scale
+            peak_pools = peak_pair_samples(current, following, done, sample_peak, sample_valid & valid,
+                first_hit, links, near_margin, self.generator)
             for name, pool in zip(('warning', 'matched_safe', 'near_safe', 'ordinary_safe'), peak_pools):
                 metrics[f'pair_peak_available_{name}'] = float(len(pool))
+            if self.pair_opposing_hard_negatives:
+                yaw = td.get(('agents', 'info', 'nod_world_yaw')).reshape(current['g'].shape[:-1])
+                opposing_near_safe = matched_opposing_safe_anchors(
+                    current, following, done, y, peak_pools[0], peak_pools[2], yaw,
+                    math.ceil(PAIR_OPPOSING_WINDOW_SECONDS / p.dt), near_margin).cpu()
+                metrics['pair_peak_available_opposing_hard_negative'] = float(opposing_near_safe.sum())
         if self.pair_entry_steps:
             paired, candidates = paired_first_entry_events(
                 current, valid, first_hit, links, PAIR_ENTRY_PRECEDING_STEPS, self.generator)
@@ -1356,12 +1503,15 @@ class SafetyValueManager:
                            pair_event_fallback_rollout=float(not use_event_batches))
         losses = []
         for _ in range(self.parameters.safety_value_num_epochs):
-            if self.pair_peak_steps:
+            if self.pair_peak_sampling:
                 if not len(peak_pools[0]):
                     break
-                selected = sample_peak_pair_anchors(peak_pools, self.generator)
+                selected = sample_peak_pair_anchors(
+                    peak_pools, self.generator, opposing_near_safe=opposing_near_safe)
                 for index, pool in enumerate(selected):
                     peak_counts[index] += len(pool)
+                if opposing_near_safe is not None:
+                    opposing_fit_count += int(opposing_near_safe[tuple(selected[2].T)].sum())
                 num_batches = min(len(selected[0]), math.ceil(target.shape[0] / batch_size))
                 chunks = [pool.tensor_split(num_batches) for pool in selected]
                 batches = ((None, torch.cat(parts)) for parts in zip(*chunks))
@@ -1432,12 +1582,15 @@ class SafetyValueManager:
             metrics.update(pair_event_fit_samples=float(fitted_pairs), pair_event_fit_early=float(fitted_early),
                            pair_event_fit_near_safe=float(fitted_near),
                            pair_event_fit_early_fraction=fitted_early / max(1, fitted_pairs))
-        if self.pair_peak_steps:
+        if self.pair_peak_sampling:
             total = sum(peak_counts)
             for name, count in zip(('warning', 'matched_safe', 'independent_safe'), peak_counts):
                 metrics[f'pair_peak_fit_{name}'] = float(count)
                 metrics[f'pair_peak_fit_{name}_fraction'] = count / max(1, total)
             metrics['pair_peak_fit_conflict_fraction'] = sum(peak_counts[:2]) / max(1, total)
+            if opposing_near_safe is not None:
+                metrics['pair_peak_fit_opposing_hard_negative'] = float(opposing_fit_count)
+                metrics['pair_peak_fit_opposing_hard_negative_fraction'] = opposing_fit_count / max(1, peak_counts[2])
         self.optimizer.zero_grad(set_to_none=True)
         with torch.no_grad():
             if self.stratified_mse:
@@ -1475,6 +1628,9 @@ class SafetyValueManager:
             print("[INFO] Safety Value:", self.last_load_info)
             return False
         checkpoint = torch.load(path, map_location=self.parameters.device)
+        source_contract = checkpoint.get('contract')
+        road_transfer = (self.train_road_head and not load_optimizer
+                         and source_contract == {k: v for k, v in self.contract.items() if k != 'road_head'})
         expanded = False
         if checkpoint.get('contract') != self.contract and expand_waypoints and self.route_waypoints:
             from .compact_value import SIGMARL_PAIR_DIM
@@ -1485,7 +1641,7 @@ class SafetyValueManager:
                 checkpoint['model']['edge.0.weight'] = F.pad(
                     weights, (0, self.contract['pair_dim'] - SIGMARL_PAIR_DIM))
                 expanded = True
-        if checkpoint.get('contract') != self.contract and not expanded:
+        if source_contract != self.contract and not (expanded or road_transfer):
             self.last_load_info = "incompatible State Value contract; fresh shadow Value (old Q is not migrated)"
             print("[WARN] Safety Value:", self.last_load_info)
             return False
@@ -1509,10 +1665,12 @@ class SafetyValueManager:
                 # fitted with another loss. Do not silently reuse them.
                 self.optimizer.state.clear()
             self.generator.set_state(checkpoint["generator"].cpu())
-        if load_optimizer or continue_sampler:
+        if (load_optimizer or continue_sampler) and not road_transfer:
             self.sampler_state = checkpoint["sampler_state"]
             self.start_buffer_state = checkpoint.get("start_buffer_state")
         self.last_load_info = "loaded shadow Value; not used for action selection"
+        if road_transfer:
+            self.last_load_info += '; v19 pair weights fixed, fitting the road head with fresh Adam and sampling'
         if expanded:
             self.last_load_info += '; initialized new waypoint weights to zero with fresh Adam'
         if load_optimizer and loss_changed:

@@ -1,5 +1,7 @@
 """Short-window credit assignment, reset boundaries and gate-only PPO updates."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from tensordict import TensorDict
@@ -8,6 +10,7 @@ from torchrl.objectives import ClipPPOLoss
 
 from test_nod_evidence_gate import make_actor, cached_data
 from utilities.helper_training import Parameters
+from utilities.nod_marl.dgppo import safety_ramp
 from utilities.nod_marl.gate_training import ordered_gate_windows, freeze_actor_body_gradients
 from utilities.nod_marl.policy import (
     replay_evidence_sequence, NOD_ACTOR_EDGE_CONTEXT_KEY, NOD_ACTOR_MESSAGE_KEY,
@@ -40,6 +43,51 @@ def test_windows_never_mix_environments_or_change_time_order():
     torch.testing.assert_close(windows['nested', 'value'], windows['stamp'] + 100)
     with pytest.raises(ValueError):
         ordered_gate_windows(data, 6)
+
+
+def test_v19_attention_profiles_share_the_replay_and_update_schedule():
+    prefix = 'configs/current/policy_rollout_safety/27_v19_gated_'
+    fixed, joint = [Parameters.from_json(prefix + mode + '_attention.json')
+                    for mode in ('frozen', 'joint')]
+    assert {k for k, v in fixed.to_dict().items() if joint.to_dict()[k] != v} == {
+        'nod_evidence_gate_freeze', 'where_to_save'}
+    assert fixed.nod_evidence_gate_freeze and not joint.nod_evidence_gate_freeze
+    assert joint.dgppo_opinion_alpha and not joint.dgppo_opinion_penalty_gain
+    assert joint.nod_evidence_target == 'geometric' and joint.nod_fixed_evidence_mapping
+    assert joint.training_init_checkpoint.endswith('/21_v19_actor_gated/reward3.28')
+    assert joint.nod_evidence_gate_sequence_length == 8
+    assert joint.n_iters == 10 and joint.safety_finetune_fixed_ppo_updates == 64
+    assert Parameters.from_dict(joint.to_dict()).to_dict() == joint.to_dict()
+
+
+def test_v19_joint_scratch_ramps_on_actor_rollouts_with_frozen_value():
+    config = 'configs/current/policy_rollout_safety/28_v19_joint_from_scratch.json'
+    parameters = Parameters.from_json(config)
+    assert parameters.safety_training_mode == 'scratch'
+    assert not parameters.training_init_checkpoint and not parameters.nod_freeze_training
+    assert parameters.safety_value_frozen_checkpoint.endswith('/19_pair_peak_10step_1000/final_safety_value.pth')
+    assert Parameters.from_dict(parameters.to_dict()).to_dict() == parameters.to_dict()
+    manager = SimpleNamespace(parameters=parameters, barrier_fit_batches=0)
+    assert [safety_ramp(manager, actor_rollouts=i) for i in (0, 24, 25, 48, 49, 249)] == [
+        0., 0., 0.04, 0.96, 1., 1.]
+    assert safety_ramp(manager) == 0.
+
+
+def test_responsibility_loss_updates_attention_only_for_labeled_opinions():
+    _, module, manager, _ = make_actor(sequence_length=8, target='attention')
+    data, _ = sequence_data(manager, module)
+    cached_opinions = data[NOD_ACTOR_EDGE_CONTEXT_KEY].clone()
+    valid = data[NOD_EVIDENCE_GATE_CONTEXT_KEY][..., -1].bool()
+    data.set(('agents', 'opinion_target_valid'), torch.zeros_like(valid))
+    data.set(('agents', 'opinion_target'), torch.full_like(valid, 0., dtype=torch.float32))
+    assert module.responsibility_supervision_loss(data) is None
+    data.set(('agents', 'opinion_target_valid'), valid)
+    loss = module.responsibility_supervision_loss(data)
+    loss.backward()
+    assert module.evidence_gate.net[-1].bias.grad.abs().item() > 0
+    assert all(p.grad is None for p in manager.model.parameters())
+    assert all(p.grad is None for p in module.aggregator.parameters())
+    torch.testing.assert_close(data[NOD_ACTOR_EDGE_CONTEXT_KEY], cached_opinions, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize('target', ['evidence', 'attention'])

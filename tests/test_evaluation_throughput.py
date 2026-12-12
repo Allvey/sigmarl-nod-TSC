@@ -42,6 +42,24 @@ def test_throughput_reports_zero_for_open_routes_without_exits():
     torch.testing.assert_close(_compute_exit_throughput(_exit_info(), 0.1), torch.zeros(2))
 
 
+@pytest.mark.parametrize('kind,prefix', [('best', 'reward3.28'), ('final', 'final')])
+def test_evaluation_selects_requested_checkpoint_metadata(tmp_path, kind, prefix):
+    for name, score in (('reward3.28', 3.28), ('final', 3.14)):
+        (tmp_path / f'{name}_data.json').write_text(json.dumps({
+            'parameters': {'episode_reward_mean_current': score},
+        }))
+        (tmp_path / f'{name}_policy.pth').touch()
+    model_path = str(tmp_path) + '/'
+    evaluator = Evaluation(model_paths=[model_path], render_titles=['Test'], checkpoint_kind=kind)
+    evaluator.model_i = 0
+    evaluator.model_i_path = model_path
+    evaluator._load_parameters()
+    evaluator._adjust_parameters()
+    assert evaluator.selected_checkpoint_prefix == prefix
+    assert evaluator.selected_checkpoint_metadata == tmp_path / f'{prefix}_data.json'
+    assert evaluator.parameters.is_load_final_model == (kind == 'final')
+
+
 @pytest.mark.parametrize("original_fields", [False, True])
 @pytest.mark.parametrize("enable_ttc", [False, True])
 def test_metric_collection_accepts_real_tensordict(original_fields, enable_ttc, monkeypatch):

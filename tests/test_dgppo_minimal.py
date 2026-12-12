@@ -198,10 +198,10 @@ def test_real_short_training_save_load_and_gradient_isolation(tmp_path, monkeypa
     monkeypatch.setenv('WANDB_MODE', 'disabled')
     original = training.prepare_barrier_advantage
     checks = []
-    def checked(manager, td, key):
+    def checked(manager, td, key, *, actor_rollouts=None):
         protected = ['value_target', ('agents', 'action'), ('agents', 'sample_log_prob'), ('next', 'agents', 'reward')]
         saved = {k: td.get(k).clone() for k in protected}
-        metrics = original(manager, td, key)
+        metrics = original(manager, td, key, actor_rollouts=actor_rollouts)
         for k in protected: torch.testing.assert_close(td.get(k), saved[k])
         if metrics['barrier_ready']:
             mask = td['agents', 'barrier_violation_mask']

@@ -336,6 +336,172 @@ def test_prepare_reports_final_advantage_effect_and_dominant_road_suppression():
         assert metrics['opinion_alpha_min'] == 5 and metrics['opinion_alpha_max'] == 15
 
 
+def test_alpha_scan_reuses_values_and_keeps_opinion_guards():
+    td, state = sample()
+    info = td['agents', 'info']
+    opinions = info['nod_actor_edge_context'][..., -1]
+    opinions.zero_()
+    opinions[..., :, 0] = torch.tensor([-1., 1., -1.])
+    info['nod_opinion_variance'] = torch.full_like(opinions, .5)
+    info['nod_ttc'] = torch.ones_like(opinions)
+    info['nod_ttc'][..., 2, 0] = .3
+    value = state['g']
+    next_value = value.clone()
+    next_value[..., 0, 1] = -.5025
+    next_value[..., 1, 0] = -.4975
+    next_value[..., 2, 0] = -.5025
+    p = params()
+    p.dgppo_opinion_max_variance, p.dgppo_opinion_min_ttc = 1., .5
+    calls = []
+
+    def transition_values(*args):
+        calls.append(args)
+        return value, next_value
+
+    manager = SimpleNamespace(parameters=p, enabled=True, barrier_fit_batches=99, rollouts=1,
+                              recurrent=True, state=lambda _: state, transition_values=transition_values)
+    report = prepare_dgppo_advantage(manager, td, 'advantage', opinion_alpha_spans=[0., 2., 4.])
+
+    assert len(calls) == 1
+    torch.testing.assert_close(td['advantage'], torch.ones_like(td['advantage']))
+    assert 'barrier_violation_mask' not in td['agents'].keys()
+    assert report['near_pair_steps'] == 3 and report['near_guard_eligible_pair_steps'] == 2
+    original, moderate, wider = report['spans']
+    assert original['near']['gate_flip_rate'] == 0 and original['all']['advantage_changed_count'] == 0
+    assert (moderate['alpha_min'], moderate['alpha_max']) == (8., 12.)
+    assert (wider['alpha_min'], wider['alpha_max']) == (6., 14.)
+    assert moderate['near_pair_flips'] == 2
+    assert moderate['all']['newly_gated'] == moderate['all']['released_gate'] == 1
+    assert moderate['near']['advantage_changed_count'] == 2
+    assert moderate['near']['gate_flip_rate'] == pytest.approx(2 / 3)
+
+
+@pytest.mark.parametrize('case, expected', [
+    ('before_gate', .0012), ('after_gate', .002), ('far', 0.),
+    ('positive', 0.), ('imminent', 0.), ('uncertain', 0.), ('road', 0.), ('respawn', 0.),
+])
+def test_opinion_warning_changes_penalty_without_changing_hard_gate(case, expected):
+    td, current = sample()
+    following = {k: v.clone() for k, v in current.items()}
+    info = td['agents', 'info']
+    opinions = info['nod_actor_edge_context'][..., -1]
+    opinions.zero_()
+    opinions[..., 0, 0] = .8 if case == 'positive' else -.8
+    info['nod_opinion_variance'] = torch.full_like(opinions, 1.5 if case == 'uncertain' else .5)
+    info['nod_ttc'] = torch.full_like(opinions, .3 if case == 'imminent' else 1.)
+    following['g'][..., 0, 1] = {'after_gate': -.496, 'far': -.52}.get(case, -.504)
+    if case == 'road':
+        following['g'][..., 0, -2] = -.45
+    if case == 'respawn':
+        following['other_gen'][..., 0, 1] += 1
+    p = Parameters.from_json('configs/current/policy_rollout_safety/25_v19_gated_fixed_alpha.json')
+    manager = SimpleNamespace(parameters=p, enabled=True, barrier_fit_batches=99, rollouts=1,
+                              state=lambda x: following if 'done' in x.keys() else current,
+                              model=lambda s: s['g'])
+    original = td.clone()
+    prepare_dgppo_advantage(manager, original, 'advantage')
+    report = prepare_dgppo_advantage(manager, td, 'advantage', opinion_warning_margins=[0., .25])
+    assert report['margins'][0]['eligible']['changed_count'] == 0
+    assert report['margins'][1]['eligible']['advantage_decrease_mean_changed'] == (
+        pytest.approx(expected, abs=1e-7) if expected else None
+    )
+    assert report['margins'][1]['gate_open']['changed_count'] == int(case == 'before_gate')
+    assert report['margins'][1]['gate_flip_count'] == 0
+    torch.testing.assert_close(td['advantage'], torch.ones_like(td['advantage']))
+
+    manager.parameters = Parameters.from_dict({**p.to_dict(), 'dgppo_opinion_warning_margin': .25})
+    metrics = prepare_dgppo_advantage(manager, td, 'advantage')
+    torch.testing.assert_close(td['agents', 'barrier_violation_mask'], original['agents', 'barrier_violation_mask'])
+    assert float(original['advantage'][..., 0, :] - td['advantage'][..., 0, :]) == pytest.approx(expected, abs=1e-7)
+    assert metrics['opinion_warning_gate_open_agent_count'] == int(case == 'before_gate')
+
+
+@pytest.mark.parametrize('case, expected_pairs, expected_agents', [
+    ('boost', 1, 1),
+    ('dominant_road', 1, 0),
+    ('positive', 0, 0),
+    ('neutral', 0, 0),
+    ('no_violation', 0, 0),
+    ('uncertain', 0, 0),
+    ('imminent', 0, 0),
+    ('recovery', 0, 0),
+    ('physical_unsafe', 0, 0),
+    ('reset', 0, 0),
+    ('inactive', 0, 0),
+])
+def test_opinion_penalty_keeps_fixed_gate_and_only_boosts_eligible_pair(case, expected_pairs, expected_agents):
+    td, state = sample()
+    following = {k: v.clone() for k, v in state.items()}
+    value = state['g'].clone()
+    next_value = value.clone()
+    next_value[..., 0, 1] = -.2  # Positive residual exceeds the baseline cap.
+    # Use the second scenario with a smaller pair residual, so road can dominate.
+    if case == 'dominant_road':
+        next_value[..., 0, 1] = -.4
+        next_value[..., 0, -2] = 0.
+    elif case == 'no_violation':
+        next_value[..., 0, 1] = -.6
+    elif case == 'recovery':
+        value[..., 0, 1], next_value[..., 0, 1] = .1, .3
+    elif case == 'physical_unsafe':
+        state['g'][..., 0, 1] = .1
+    elif case == 'reset':
+        following['other_gen'][..., 0, 1] += 1
+
+    info = td['agents', 'info']
+    z = info['nod_actor_edge_context'][..., -1]
+    z.zero_()
+    z[..., 0, 0] = {'positive': .8, 'neutral': -.05}.get(case, -.8)
+    info['nod_opinion_variance'] = torch.full_like(z, .5)
+    info['nod_ttc'] = torch.full_like(z, 1.)
+    if case == 'uncertain':
+        info['nod_opinion_variance'][..., 0, 0] = 1.5
+    elif case == 'imminent':
+        info['nod_ttc'][..., 0, 0] = .3
+    elif case == 'inactive':
+        info['nod_opinion_active'] = info['nod_actor_edge_mask'].clone()
+        info['nod_opinion_active'][..., 0, 0] = False
+
+    p = params()
+    p.dgppo_opinion_alpha = False
+    p.dgppo_penalty_scale, p.dgppo_penalty_cap, p.dgppo_weight = 5., 1., .05
+    p.dgppo_opinion_max_variance, p.dgppo_opinion_min_ttc = 1., .5
+    p.dgppo_opinion_deadzone = .1
+    manager = SimpleNamespace(parameters=p, enabled=True, barrier_fit_batches=99, rollouts=1,
+        recurrent=True, transition_values=lambda *_: (value, next_value),
+        state=lambda x: following if x.get('done', default=None) is not None else state)
+    baseline = td.clone()
+    prepare_dgppo_advantage(manager, baseline, 'advantage')
+    p.dgppo_opinion_penalty_gain = .5
+    metrics = prepare_dgppo_advantage(manager, td, 'advantage')
+
+    assert torch.equal(td['agents', 'barrier_violation_mask'],
+                       baseline['agents', 'barrier_violation_mask'])
+    assert metrics['opinion_penalty_pair_count'] == expected_pairs
+    assert metrics['opinion_penalty_agent_changed_count'] == expected_agents
+    expected = baseline['advantage'].clone()
+    if case == 'boost':
+        assert metrics['opinion_penalty_relative_mean_when_changed'] == pytest.approx(.4)
+        expected[..., 0, :] -= .05 * .4
+    torch.testing.assert_close(td['advantage'], expected)
+
+
+def test_v19_penalty_experiment_diff_and_budget_roundtrip():
+    prefix = 'configs/current/policy_rollout_safety/26_v19_gated_'
+    fixed, opinion = [Parameters.from_json(prefix + mode + '_penalty.json')
+                      for mode in ('fixed', 'opinion')]
+    diff = {k for k, v in fixed.to_dict().items() if opinion.to_dict()[k] != v}
+    assert diff == {'where_to_save', 'dgppo_opinion_penalty_gain'}
+    assert fixed.dgppo_alpha == 10 and not fixed.dgppo_opinion_alpha
+    assert fixed.safety_finetune_fixed_ppo_updates == 64
+    assert opinion.dgppo_opinion_penalty_gain == .5
+    assert Parameters.from_dict(opinion.to_dict()).to_dict() == opinion.to_dict()
+    with pytest.raises(ValueError, match='fixed-alpha gated DGPPO'):
+        Parameters.from_dict(dict(opinion.to_dict(), dgppo_opinion_alpha=True))
+    with pytest.raises(ValueError, match='Fixed PPO update budget'):
+        Parameters.from_dict(dict(opinion.to_dict(), safety_finetune_fixed_ppo_updates=481))
+
+
 def test_new_contract_reuses_value_weights_and_restarts_warmup(tmp_path):
     old = SafetyValueManager(Parameters.from_json('configs/archive/nod_history/config_dgppo_nod_fixed_finetune.json'),5,('agents','observation'))
     new = SafetyValueManager(params(),5,('agents','observation'))

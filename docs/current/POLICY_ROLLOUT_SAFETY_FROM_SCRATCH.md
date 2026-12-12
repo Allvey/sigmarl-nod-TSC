@@ -1,6 +1,77 @@
 # CBF 基础训练与 NOD / 策略轨迹 Safety Value 接续训练
 
-## 当前执行：10 步车车风险峰值，接续到累计 1000 轮
+## v19 固定 α 硬门控三阶段复现
+
+这条路线从随机初始化开始，以原 `21_v19_actor_gated` 为对照。三个阶段统一使用 4 车 `CPM_mixed`、CBF 奖励和训练种子 `5080868027432654403`。
+
+| 阶段 | 轮次 | 训练内容 |
+| --- | ---: | --- |
+| `01_cbf_ppo` | 250 | 使用 `2a8b05d`（加入CBF奖励）的纯 CBF-PPO 配置从头训练 Actor 和任务 Critic。 |
+| `02_nod_pair_value` | 500 | 自动选择阶段 1 奖励最高的中间检查点。将 Actor 的新增意见输入列初始化为零，并固定 Actor、任务 Critic 和意见消息模块。前 30 轮同时监督训练 NOD 和 Safety Value，之后固定 NOD，继续拟合 Safety Value。 |
+| `03_actor_gated` | 60 | 固定 NOD 和 Safety Value，用 PPO 微调 Actor、意见消息和任务 Critic。沿用车车硬门控、固定 `α=10`、安全惩罚权重 `0.05` 和 KL 阈值 `0.005`。 |
+
+NOD 使用几何证据和未来责任标签监督误差方差与意见。Safety Value 使用独立的确定性策略采样，按 v19 的事件采样规则拟合未来 10 步的三圆净距峰值风险，学习率固定为 `3e-4`，输入不包含意见。第三阶段从第二阶段的 `final` 加载三个模块。
+
+在项目根目录依次执行这三条命令。
+
+```bash
+config_dir=configs/current/v19_cbf_three_stage
+python main_training.py --method ppo --config "$config_dir/01_cbf_ppo.json" &&
+python main_training.py --method nod --config "$config_dir/02_nod_pair_value.json" &&
+python main_training.py --method nod --config "$config_dir/03_actor_gated.json"
+```
+
+检查点和日志统一写入 `checkpoints/nod_v19_cbf_three_stage/seed5080868027432654403/`，最终控制器在 `03_actor_gated/final`。先前联合训练版的配置和结果仍位于各自的 `v19_three_stage` 和 `nod_v19_three_stage` 目录。
+
+每轮指标追加到各阶段的 `training_metrics.jsonl`。第一、三阶段在奖励创新高时保存 `reward*_policy.pth` 等权重，训练结束时输出 `reward*_training_process.pdf`。W&B 沿用当前环境设定，需要纯本地记录时可显式设置 `WANDB_MODE=offline`。
+
+原 v19 在开始拟合车车 Value 时重新初始化 Value 权重，并继承 `03_control_critical/final` 的采样策略与关键起点缓冲。此处使用固定的 CBF-PPO 策略采样，并在阶段 2 重新积累关键起点，因此训练数据分布会有差别。原 v19 在 500 和 1000 轮前各 100 轮的训练轨迹上，按预警样本数汇总的召回率分别为 61.32% 和 62.10%，峰值净距 MAE 的逐轮均值分别为 4.46 和 3.85 cm。历史 `reward3.28` 来自原流程，三阶段版的控制效果以配对评估为准。
+
+```bash
+old_run=checkpoints/nod_policy_rollout_safety_legacy_4cars/seed5080868027432654403
+new_run=checkpoints/nod_v19_cbf_three_stage/seed5080868027432654403
+python utilities/evaluation_tase26.py \
+  --model-paths "$old_run/21_v19_actor_gated" "$new_run/03_actor_gated" \
+  --legends "v19 Original" "v19 Three Stage" --checkpoint-kind final \
+  --scenarios CPM_mixed intersection_3 --seed 101 --num-simulations 32 --steps 1200 \
+  --output-root outputs/benchmarks/v19_cbf_three_stage
+```
+
+### 第三阶段对照：意见调节车车 α
+
+从同一份 `02_nod_pair_value/final` 开始训练 60 轮。启用 `dgppo_opinion_alpha`，将意见方差上限设为 `1.0`，以适应该 NOD 的方差量级。满足车辆对身份、交互、安全侧、方差和 TTC 筛选，且 `|z| > 0.1` 时，使用 `α = 10 + 2z`，其余情况使用基础值 `10`。NOD 与 Safety Value 冻结，其他 PPO 和硬门控设置沿用固定 α 分支。
+
+```bash
+python main_training.py --method nod \
+  --config configs/current/v19_cbf_three_stage/03_actor_gated_opinion_alpha.json
+```
+
+输出在同一训练根目录下的 `03_actor_gated_opinion_alpha/`。可用其中的 `training_metrics.jsonl` 查看 `safety_value/opinion_applied_count` 和 `safety_value/opinion_agent_flip_rate`，分别确认意见的作用范围和硬门控判定的改变频率。
+
+若要观察延长训练的效果，可从自适应分支第 60 轮的 `final` 接训 30 轮。PPO 主参数组和消息参数组分别沿用此前训练结束时的学习率 `1e-6`、`3e-6`，在这 30 轮内保持固定。接训加载模型权重并重新初始化 PPO Adam 和采样进程。输出目录为 `03_actor_gated_opinion_alpha_continue30/`，该目录日志的第 1 轮对应累计第 61 轮。
+
+```bash
+python main_training.py --method nod \
+  --config configs/current/v19_cbf_three_stage/03_actor_gated_opinion_alpha_continue30.json
+```
+
+### 第三阶段长训：从第二阶段起点微调 500 或 1000 轮
+
+直接加载 `02_nod_pair_value/final`，用意见调节的车车硬门控进行 500 轮 PPO 微调。NOD 和 Safety Value 冻结。主学习率在整个阶段内由 `1e-5` 线性降到 `1e-6`，意见消息模块由 `3e-5` 降到 `3e-6`。日志和检查点写入 `03_actor_gated_opinion_alpha_500/`。
+
+```bash
+python main_training.py --method nod \
+  --config configs/current/v19_cbf_three_stage/03_actor_gated_opinion_alpha_500.json
+```
+
+1000 轮分支同样加载 `02_nod_pair_value/final`。学习率在整个 1000 轮微调阶段内线性衰减，日志和检查点写入 `03_actor_gated_opinion_alpha_1000/`。
+
+```bash
+python main_training.py --method nod \
+  --config configs/current/v19_cbf_three_stage/03_actor_gated_opinion_alpha_1000.json
+```
+
+## 历史配置：10 步车车风险峰值，接续到累计 1000 轮
 
 从第 500 轮的 `final` 检查点再训练 500 轮，恢复 Safety Value 权重、Adam 状态、采样 RNG 和关键起点缓冲。学习率继续使用 `3e-4`。接续日志的第 1 轮对应累计第 501 轮。
 

@@ -443,6 +443,34 @@ class NODOpinionManager:
             loss = loss + float(getattr(self.parameters, "nod_quantile_weight", 1.0)) * quantile_loss
         return loss, nll, calibration, brier, dynamics_valid, calibration_valid
 
+    def _rollout_labels(self, tensordict, positions, velocities, generations, indices, mask):
+        yaws = self._get_rollout_tensor(tensordict, "nod_world_yaw")
+        return build_counterfactual_labels(
+            positions, velocities, generations, indices, mask,
+            horizon=int(getattr(self.parameters, "nod_counterfactual_horizon", 8)),
+            dt=float(self.parameters.dt),
+            safe_distance=float(getattr(self.parameters, "nod_safe_distance", 0.25)),
+            label_slope=float(getattr(self.parameters, "nod_label_slope", 12.0)),
+            label_margin=float(getattr(self.parameters, "nod_label_margin", 0.02)),
+            mode=self.label_mode,
+            reference_seconds=float(getattr(self.parameters, "nod_reference_seconds", 2.0)),
+            geometry=self.geometry,
+            yaws=yaws.detach().reshape(positions.shape[:-1]) if self.geometry_contract is not None else None,
+        )
+
+    def actor_responsibility_targets(self, rollout):
+        """Build targets once on complete sequences, before PPO shuffles windows."""
+        info = rollout.get(("agents", "info"))
+        generations = info["nod_ego_generation"].long()
+        if generations.ndim == 4:
+            generations = generations.squeeze(-1)
+        labels = self._rollout_labels(
+            rollout, info["nod_world_pos"].detach(), info["nod_world_vel"].detach(),
+            generations, info["nod_neighbor_indices"].long(), info["nod_actor_edge_mask"].bool(),
+        )
+        valid = labels["valid"] & info["nod_evidence_gate_context"][..., -1].bool()
+        return labels["label"], valid
+
     def train_on_rollout(self, tensordict) -> Dict[str, float]:
         """Train NOD directly on ordered physical interaction sequences."""
 
@@ -487,22 +515,8 @@ class NODOpinionManager:
         positions = positions.detach()
         velocities = velocities.detach()
 
-        labels = build_counterfactual_labels(
-            positions,
-            velocities,
-            ego_generations,
-            neighbor_indices,
-            edge_mask,
-            horizon=int(getattr(self.parameters, "nod_counterfactual_horizon", 8)),
-            dt=float(self.parameters.dt),
-            safe_distance=float(getattr(self.parameters, "nod_safe_distance", 0.25)),
-            label_slope=float(getattr(self.parameters, "nod_label_slope", 12.0)),
-            label_margin=float(getattr(self.parameters, "nod_label_margin", 0.02)),
-            mode=self.label_mode,
-            reference_seconds=float(getattr(self.parameters, "nod_reference_seconds", 2.0)),
-            geometry=self.geometry,
-            yaws=(self._get_rollout_tensor(tensordict, "nod_world_yaw").detach().reshape(positions.shape[:-1])
-                  if self.geometry_contract is not None else None),
+        labels = self._rollout_labels(
+            tensordict, positions, velocities, ego_generations, neighbor_indices, edge_mask,
         )
         opinion_mask = (
             labels.get("reference_active")

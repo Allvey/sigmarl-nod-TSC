@@ -12,8 +12,11 @@ from utilities.mappo_cavs import mappo_cavs
 from utilities.nod_marl.dgppo import constraint_alpha, dgppo_advantage
 from utilities.nod_marl.safety_value import (
     VALUE_HEADS,
+    PAIR_EVENT_NEAR_MARGIN_M,
+    PAIR_OPPOSING_HEADING_DEG, PAIR_OPPOSING_WINDOW_SECONDS,
     DeterministicSafetySampler,
     SafetyValueManager,
+    opposing_pair_headings,
     observed_risk_window,
     PAIR_ENTRY_HORIZON_STEPS, PAIR_PEAK_HORIZON_STEPS, pair_first_entry_targets,
     pair_future_targets, pair_peak_targets, pair_window_targets,
@@ -160,14 +163,17 @@ def turn_cue_groups(rollout, current, direction, dt):
 @torch.no_grad()
 def pair_window_scores(before, after, rollout, *, motion_breakdown=False):
     entry_or_peak_comparison = (after.pair_entry_steps or after.pair_peak_steps) and before.pair_observed_steps
+    multi_step = after.pair_dgppo_lambda
 
     def common_contract(manager):
         feature_keys = {"input_mode", "observation_dim", "pair_dim", "features",
                         "history_seconds", "feature_lookahead", "intent", "motion",
                         "map_route_features", "route_waypoints"}
-        if entry_or_peak_comparison:
-            # Score both heads against the new target on the same physical data.
+        if entry_or_peak_comparison or multi_step:
+            # Training targets can differ when scoring the same physical rollout.
             feature_keys.update(('target', 'horizon_steps', 'truncated_positive'))
+        if multi_step:
+            feature_keys.update(('gamma', 'gae_lambda'))
         return {key: value for key, value in manager.contract.items() if key not in feature_keys}
 
     if not before.pair_only or common_contract(before) != common_contract(after):
@@ -180,6 +186,8 @@ def pair_window_scores(before, after, rollout, *, motion_breakdown=False):
         if not torch.equal(current[key], after_current[key]):
             raise ValueError(f"Observed pair comparison differs in {key}")
     done = rollout.get(("next", "done"))
+    if multi_step:
+        return pair_dgppo_scores(before, after, rollout, current, following, done)
     if after.pair_peak_steps:
         target, complete, *_ = pair_peak_targets(current, following, done, after.pair_peak_steps)
     elif after.pair_entry_steps:
@@ -232,6 +240,57 @@ def pair_window_scores(before, after, rollout, *, motion_breakdown=False):
     return result
 
 
+def pair_dgppo_scores(before, after, rollout, current, following, done):
+    """Score both Values against one second of observed geometric risk."""
+    p = after.parameters
+    horizon = math.ceil(PAIR_OPPOSING_WINDOW_SECONDS / p.dt)
+    peak, complete, hits, _, _ = pair_peak_targets(current, following, done, horizon)
+    terminal = done.bool().reshape(*rollout.batch_size, 1, 1)
+    signals, valid_masks = {}, []
+    for name, manager in (("before", before), ("after", after)):
+        own_current = current if name == "before" else manager.state(rollout)
+        own_next = following if name == "before" else manager.state(rollout.get("next"))
+        for key in ("g", "valid", "ego_gen", "other_gen"):
+            torch.testing.assert_close(own_next[key], following[key])
+        value, next_value = manager.transition_values(own_current, own_next, done)
+        next_value = torch.where(terminal, following["g"], next_value)
+        _, details = dgppo_advantage(torch.zeros_like(value[..., :1]), own_current, own_next,
+                                     value, next_value, dt=p.dt, alpha=p.dgppo_alpha,
+                                     eps=0., weight=0.)
+        signals[name] = {"value": value, "residual": details["delta"]}
+        valid_masks.append(details["valid"])
+
+    common = complete & (current["g"] <= 0) & valid_masks[0] & valid_masks[1]
+    warning = common & (hits >= 0)
+    safe = common & (hits < 0)
+    threshold = -PAIR_EVENT_NEAR_MARGIN_M / p.vehicle_risk_scale
+    nearby_safe = safe & (torch.maximum(current["g"], peak) >= threshold)
+    n_agents = current["g"].shape[-2]
+    yaw = rollout.get(("agents", "info", "nod_world_yaw")).reshape(*rollout.batch_size, n_agents)
+    opposing_safe = nearby_safe[..., :n_agents] & opposing_pair_headings(yaw)
+
+    env, frame, ego, other = warning.nonzero(as_tuple=True)
+    hit_frames = hits[warning]
+    events = torch.stack((env, hit_frames, torch.minimum(ego, other), torch.maximum(ego, other)), dim=-1)
+    unique_events, event_index = events.unique(dim=0, return_inverse=True)
+    lead_seconds = (hit_frames - frame + 1).float() * p.dt
+    entries = dict(index=event_index.cpu(), lead_seconds=lead_seconds.cpu(),
+                   count=len(unique_events))
+    result = {}
+    for name, model_signals in signals.items():
+        result[name] = dict(warning=model_signals["value"][warning].cpu(),
+                            safe=model_signals["value"][safe].cpu(),
+                            control_diagnostics={}, entries=entries)
+        for signal, score in model_signals.items():
+            result[name]["control_diagnostics"][signal] = dict(
+                warning=score[warning].cpu(),
+                safe=score[safe].cpu(),
+                nearby_safe=score[nearby_safe].cpu(),
+                opposing_nearby_safe=score[..., :n_agents][opposing_safe].cpu(),
+            )
+    return result
+
+
 def alarm_rate(values, threshold, tie_fraction=0.):
     if not values.numel():
         return None
@@ -258,6 +317,80 @@ def matched_alarm_point(scores, alarm_budget):
                 **alarm_rates(scores, threshold, tie_fraction))
 
 
+def event_warning_leads(entries, warning_scores, threshold):
+    """Use the earliest alarm across both directions of each entry event."""
+    leads = entries["lead_seconds"]
+    return leads.new_zeros(entries["count"]).scatter_reduce_(
+        0, entries["index"], torch.where(warning_scores > threshold, leads, 0.), reduce="amax")
+
+
+def summarize_signal(rows, signal, threshold, *, alarm_budget=None):
+    data = [row["control_diagnostics"][signal] for row in rows]
+    pooled = {key: torch.cat([row[key] for row in data]) for key in data[0]}
+    leads = torch.cat([event_warning_leads(row["entries"], scores["warning"], threshold)
+                       for row, scores in zip(rows, data)])
+    detected = leads[leads > 0]
+    metrics = dict(
+        nearby_safe_count=pooled["nearby_safe"].numel(),
+        nearby_safe_alarm_rate=alarm_rate(pooled["nearby_safe"], threshold),
+        opposing_nearby_safe_count=pooled["opposing_nearby_safe"].numel(),
+        opposing_nearby_safe_alarm_rate=alarm_rate(pooled["opposing_nearby_safe"], threshold),
+        entry_events=leads.numel(),
+        entry_events_warned=detected.numel(),
+        entry_event_recall=detected.numel() / leads.numel() if leads.numel() else None,
+        median_lead_seconds_detected=float(detected.quantile(.5)) if detected.numel() else None,
+        mean_lead_seconds_including_missed=float(leads.mean()) if leads.numel() else None,
+    )
+    rates = alarm_rates(pooled, threshold)
+    if alarm_budget is not None:
+        return dict(threshold_zero=rates, matched_alarm=matched_alarm_point(pooled, alarm_budget),
+                    **metrics)
+    return dict(threshold=threshold, warning_count=pooled["warning"].numel(),
+                safe_window_count=pooled["safe"].numel(), **rates, **metrics)
+
+
+def summarize_control_diagnostics(rows, alarm_budget):
+    return {signal: summarize_signal(rows, signal, 0., alarm_budget=alarm_budget)
+            for signal in ("value", "residual")}
+
+
+def calibrate_residual_threshold(calibration, heldout):
+    """Set a fixed threshold from calibration seeds, then apply it to held-out seeds."""
+    if not calibration or not heldout or set(calibration) & set(heldout):
+        raise ValueError("Residual calibration requires nonempty, disjoint seed sets")
+
+    def opposing_scores(model):
+        return torch.cat([row[model]["control_diagnostics"]["residual"]["opposing_nearby_safe"]
+                          for row in calibration.values()])
+
+    reference, candidate = opposing_scores("before"), opposing_scores("after")
+    if not reference.numel() or reference.numel() != candidate.numel():
+        raise ValueError("Residual calibration requires shared safe opposing encounters")
+    max_alarms = int((reference > 0.).sum())
+    threshold = 0.
+    if int((candidate > 0.).sum()) > max_alarms:
+        # With a strict cutoff, ties at this score cannot exceed the budget.
+        threshold = float(candidate.kthvalue(candidate.numel() - max_alarms).values)
+
+    def compare(rows):
+        return {
+            "before_zero": summarize_signal([row["before"] for row in rows], "residual", 0.),
+            "after_zero": summarize_signal([row["after"] for row in rows], "residual", 0.),
+            "after_calibrated": summarize_signal(
+                [row["after"] for row in rows], "residual", threshold),
+        }
+
+    return dict(
+        constraint="calibration_opposing_nearby_safe_alarms_at_most_v19_zero",
+        max_calibration_alarms=max_alarms,
+        calibration_seeds=list(calibration),
+        threshold=threshold,
+        calibration=compare(calibration.values()),
+        heldout=compare(heldout.values()),
+        heldout_per_seed={seed: compare([row]) for seed, row in heldout.items()},
+    )
+
+
 def summarize_pair_windows(by_seed, alarm_budget):
     combined, per_seed = {}, {seed: {} for seed in by_seed}
     for model in ("before", "after"):
@@ -269,6 +402,9 @@ def summarize_pair_windows(by_seed, alarm_budget):
             threshold_zero=alarm_rates(scores, 0.),
             matched_alarm=matched,
         )
+        if "control_diagnostics" in next(iter(by_seed.values()))[model]:
+            combined[model]["control_diagnostics"] = summarize_control_diagnostics(
+                [row[model] for row in by_seed.values()], alarm_budget)
         for breakdown in ("motion", "map_routes"):
             groups = next(iter(by_seed.values()))[model].get(breakdown, {})
             if not groups:
@@ -307,6 +443,9 @@ def summarize_pair_windows(by_seed, alarm_budget):
                 at_pooled_threshold=(alarm_rates(individual, matched["threshold"],
                                                  matched["tie_fraction"]) if matched else None),
             )
+            if "control_diagnostics" in individual:
+                per_seed[seed][model]["control_diagnostics"] = summarize_control_diagnostics(
+                    [individual], alarm_budget)
     return combined, per_seed
 
 
@@ -364,6 +503,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=DEFAULT_CONFIG)
     parser.add_argument("--seeds", type=int, nargs="+", default=[101, 202, 303])
+    parser.add_argument("--calibration-seeds", type=int, nargs="+",
+                        help="Calibrate the pair DGPPO residual to v19's safe opposing-pair alarm rate")
     parser.add_argument("--after", type=Path, help="Override the refitted Safety Value checkpoint path")
     parser.add_argument("--before", type=Path, help="Optional compatible reference Value (same frozen behavior)")
     parser.add_argument("--output", type=Path, help="Optional JSON output path")
@@ -377,7 +518,8 @@ def main():
     pair_future = p.safety_value_label_mode == 'pair_future_5step'
     pair_entry = p.safety_value_label_mode == 'pair_first_entry_10step'
     pair_peak = p.safety_value_label_mode == 'pair_peak_10step'
-    observed_pair = pair_window or pair_future or pair_entry or pair_peak
+    pair_dgppo = p.safety_value_label_mode == 'pair_dgppo_lambda'
+    observed_pair = pair_window or pair_future or pair_entry or pair_peak or pair_dgppo
     if p.nod_training_mode != "value_only" or not (observed_pair or p.safety_value_observed_floor_seconds):
         parser.error("--config must be a value_only run with observed pair labels or an observed floor")
     if args.motion_breakdown and not pair_window:
@@ -389,12 +531,18 @@ def main():
         parser.error("Observed pair comparison requires --before with a Value checkpoint and its data JSON")
     if not 0 < args.alarm_rate < 1:
         parser.error("--alarm-rate must be between 0 and 1")
-    if (p.seed in args.seeds or len(set(args.seeds)) != len(args.seeds)
-            or any(seed < 0 for seed in args.seeds)):
-        parser.error("--seeds must be distinct, nonnegative and different from the training seed")
+    calibration_seeds = args.calibration_seeds or []
+    if calibration_seeds and not pair_dgppo:
+        parser.error("--calibration-seeds requires a pair DGPPO config")
+    all_seeds = args.seeds + calibration_seeds
+    if (p.seed in all_seeds or len(set(all_seeds)) != len(all_seeds)
+            or any(seed < 0 for seed in all_seeds)):
+        parser.error("Evaluation and calibration seeds must be distinct, nonnegative, and exclude the training seed")
     after = args.after or Path(p.where_to_save) / "final_safety_value.pth"
     if not after.is_file():
         parser.error(f"Run the Value refit first. Checkpoint missing at {after}")
+    calibration = {seed: evaluate_seed(args.config, after, seed, args.before)
+                   for seed in calibration_seeds}
     by_seed = {seed: evaluate_seed(args.config, after, seed, args.before,
                                   motion_breakdown=args.motion_breakdown) for seed in args.seeds}
     if observed_pair:
@@ -409,7 +557,14 @@ def main():
                 motion_cutoff="first_violation_or_window_end",
                 turn_cue_thresholds_deg_s=TURN_CUE_THRESHOLDS_DEG_S,
             )
-        if pair_peak:
+        if pair_dgppo:
+            horizon_steps = math.ceil(PAIR_OPPOSING_WINDOW_SECONDS / p.dt)
+            protocol.update(target='observed_pair_geometry_buffer_entry',
+                            windows='observed_entry_or_complete_safe',
+                            residual_alpha=p.dgppo_alpha,
+                            opposing_heading_difference_min_deg=PAIR_OPPOSING_HEADING_DEG,
+                            nearby_safe_margin_m=PAIR_EVENT_NEAR_MARGIN_M)
+        elif pair_peak:
             horizon_steps = PAIR_PEAK_HORIZON_STEPS
             protocol.update(target='successor_peak_within_horizon',
                             windows='observed_peak_if_positive_or_complete_safe')
@@ -425,6 +580,8 @@ def main():
         combined, per_seed = summarize(list(by_seed.values())), by_seed
         protocol = {}
         horizon_steps = max(1, round(p.safety_value_observed_floor_seconds / p.dt))
+    if calibration:
+        protocol["residual_calibration"] = calibrate_residual_threshold(calibration, by_seed)
     report = json.dumps(dict(
         before=str(args.before or p.training_init_checkpoint + "_safety_value.pth"),
         after=str(after),

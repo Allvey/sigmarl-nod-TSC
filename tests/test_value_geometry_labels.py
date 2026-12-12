@@ -25,8 +25,11 @@ FUTURE_MSE_CONFIG = 'configs/current/policy_rollout_safety/16_pair_future_5step_
 FUTURE_EVENT_CONFIG = 'configs/current/policy_rollout_safety/17_pair_future_5step_event_sampling_200.json'
 FIRST_ENTRY_CONFIG = 'configs/current/policy_rollout_safety/18_pair_first_entry_10step_200.json'
 PEAK_CONFIG = 'configs/current/policy_rollout_safety/19_pair_peak_10step_200.json'
+PAIR_DGPPO_CONFIG = 'configs/current/policy_rollout_safety/22_pair_dgppo_lambda_200.json'
+PAIR_OPPOSING_CONFIG = 'configs/current/policy_rollout_safety/23_pair_dgppo_opposing_hard_negatives_200.json'
 WAYPOINT_CONFIG = 'configs/current/policy_rollout_safety/20_pair_peak_route_waypoints_200.json'
 WAYPOINT_SCHEDULE_CONFIG = 'configs/current/policy_rollout_safety/20_pair_peak_route_waypoints_500.json'
+ROAD_CONFIG = 'configs/current/policy_rollout_safety/29_v19_road_value_100.json'
 
 
 def test_waypoint_warm_start_and_matched_peak_comparison(tmp_path):
@@ -162,6 +165,55 @@ def test_pair_peak_sampling_uses_only_clean_tracks_and_keeps_unpaired_warnings()
     assert torch.cat((warning, matched, independent)).unique(dim=0).shape[0] == sum(map(len, (warning, matched, independent)))
 
 
+def test_opposing_hard_negatives_require_a_clearance_match_and_complete_safe_window():
+    from utilities.nod_marl.safety_value import matched_opposing_safe_anchors
+
+    g = torch.full((2, 26, 3, 3), -.3)
+    g[0, 1, 0, 2] = -.9  # Starting clearance differs too much from the warning.
+    next_g = g.clone()
+    next_g[1, 15, 0, 2] = .1  # Safe at 0.5 s, but the longer window catches a violation.
+    current, following = states(g, next_g)
+    done = torch.zeros(2, 26, dtype=torch.bool)
+    target = g.clone()
+    target[0, 2, 0, 2] = .1  # The lambda target would fit this as positive.
+    yaw = torch.zeros(2, 26, 3)
+    yaw[..., 2] = torch.pi
+    warnings = torch.tensor([[0, 6, 0, 1]])
+    candidates = torch.tensor([[0, 0, 0, 2], [0, 1, 0, 2], [0, 2, 0, 2],
+                               [0, 3, 0, 1], [0, 8, 0, 2], [1, 0, 0, 2]])
+    mask = matched_opposing_safe_anchors(
+        current, following, done, target, warnings, candidates, yaw, 20, .4)
+    assert torch.equal(mask.nonzero(), candidates[:1])
+
+
+def test_opposing_hard_negatives_replace_independent_anchors_without_changing_budget():
+    base = Parameters.from_json(PAIR_DGPPO_CONFIG)
+    config = Parameters.from_json(PAIR_OPPOSING_CONFIG)
+    assert config.to_dict() == dict(base.to_dict(), where_to_save=config.where_to_save,
+                                    safety_value_pair_opposing_hard_negatives=True)
+    assert Parameters.from_dict(config.to_dict()).to_dict() == config.to_dict()
+    with pytest.raises(ValueError, match='at least one second'):
+        Parameters.from_dict(dict(config.to_dict(), safety_value_rollout_steps=19))
+
+    anchors = torch.tensor([[0, frame, 0, 1] for frame in range(48)])
+    pools = anchors.split(12)
+    priority = torch.zeros(1, 48, 2, 2, dtype=torch.bool)
+    priority[tuple(pools[2].T)] = True
+    baseline = sample_peak_pair_anchors(pools, torch.Generator().manual_seed(4))
+    preferred = sample_peak_pair_anchors(
+        pools, torch.Generator().manual_seed(4), opposing_near_safe=priority)
+    assert all(torch.equal(a, b) for a, b in zip(baseline[:2], preferred[:2]))
+    assert len(baseline[2]) == len(preferred[2]) == 8
+    assert priority[tuple(baseline[2].T)].sum() == 4
+    assert priority[tuple(preferred[2].T)].sum() == 6
+    assert preferred[2].unique(dim=0).shape[0] == len(preferred[2])
+
+    empty_priority = torch.zeros_like(priority)
+    fallback = sample_peak_pair_anchors(
+        pools, torch.Generator().manual_seed(4), opposing_near_safe=empty_priority)
+    assert all(torch.equal(a, b) for a, b in zip(baseline, fallback))
+
+
 def test_pair_peak_run_fits_three_classes_and_compares_to_first_entry():
     p = Parameters.from_json(PEAK_CONFIG)
     p.safety_value_num_epochs = 1
@@ -189,6 +241,158 @@ def test_pair_peak_run_fits_three_classes_and_compares_to_first_entry():
     scores = pair_window_scores(old, manager, td)
     assert scores['before']['warning'].numel() == scores['after']['warning'].numel() == 20
     assert scores['before']['safe'].numel() == scores['after']['safe'].numel() > 0
+
+
+def test_road_peak_warm_start_fits_only_road_readout(tmp_path):
+    p = Parameters.from_json(ROAD_CONFIG)
+    assert Parameters.from_dict(p.to_dict()).safety_value_train_road_head
+    p.safety_value_num_epochs = 1
+    observation_key = ('agents', 'observation')
+    pair = SafetyValueManager(Parameters.from_json(PEAK_CONFIG), 32, observation_key)
+    road = SafetyValueManager(p, 32, observation_key)
+    path = tmp_path / 'pair.pth'
+    torch.save(pair.checkpoint_state(), path)
+    assert road.load_if_available(path)
+    assert road.contract['road_head']['horizon_steps'] == 10
+
+    td = make_compact_td()[:, :1].expand(1, 21).clone()
+    info = td['agents', 'info']
+    info.set('sigmarl_value_node', torch.zeros(1, 21, 3, 10))
+    info.set('sigmarl_value_pair', torch.zeros(1, 21, 3, 3, 11))
+    info['safety_margins'][..., 1] = -.5
+    td.set('next', td.clone())
+    td.set(('next', 'done'), torch.zeros(1, 21, 1, dtype=torch.bool))
+    successors = td['next', 'agents', 'info', 'safety_margins']
+    successors[:, 13, 0, 1] = .15
+    successors[:, 14, 0, 1] = .6
+    td['next', 'done'][:, 14] = True
+    td.set('safety_normal_env', torch.ones(1, 21, dtype=torch.bool))
+
+    state, following = road.state(td), road.state(td['next'])
+    assert state['valid'][..., -2].all() and not state['valid'][..., :-2].any()
+    assert not state['valid'][..., -1].any()
+    y, valid, *_ = pair_peak_targets(state, following, td['next', 'done'], 10)
+    assert y[0, 5, 0, -2] == pytest.approx(.6)
+    assert not valid[0, 15, :, -2].any()
+
+    before, _ = pair.predict(td)
+    metrics = road.train_on_rollout(td)
+    after, _ = road.predict(td)
+    assert metrics['optimizer_updates'] == 1
+    assert metrics['normal_road_early_warning_count'] > 0
+    assert metrics['road_target_nonpositive_count'] > 0
+    assert 'pair_peak_fit_warning' not in metrics
+    assert not torch.equal(before[..., -2], after[..., -2])
+    assert torch.equal(before[..., :-2], after[..., :-2])
+    for name, weight in road.model.state_dict().items():
+        if not name.startswith('local_head.'):
+            assert torch.equal(weight, pair.model.state_dict()[name]), name
+    torch.save(road.checkpoint_state(), path)
+    assert road.load_if_available(path)
+    assert not pair.load_if_available(path)
+
+
+def test_pair_dgppo_refit_preserves_sampling_and_compares_control_signals(monkeypatch):
+    from scripts.evaluate_cbf_safety_value_refit import pair_window_scores, summarize_pair_windows
+    from utilities.nod_marl import dgppo
+
+    old = Parameters.from_json(PEAK_CONFIG)
+    p = Parameters.from_json(PAIR_DGPPO_CONFIG)
+    assert p.to_dict() == dict(old.to_dict(), safety_value_label_mode='pair_dgppo_lambda',
+                               where_to_save=p.where_to_save)
+    assert p.nod_training_mode == 'value_only' and p.nod_freeze_training
+    assert not p.is_using_safety_constraint and p.safety_value_fresh_init
+    old.safety_value_num_epochs = p.safety_value_num_epochs = 1
+    obs = ('agents', 'observation')
+    before = SafetyValueManager(old, 32, obs)
+    after = SafetyValueManager(p, 32, obs)
+    assert after.contract['target'] == 'max_lambda_own_pair'
+    assert after.contract['heads'] == before.contract['heads'] == 'pair_clearance'
+
+    td = make_compact_td()[:, :1].expand(1, 36).clone()
+    info = td['agents', 'info']
+    info.set('sigmarl_value_node', torch.zeros(1, 36, 3, 10))
+    info.set('sigmarl_value_pair', torch.zeros(1, 36, 3, 3, 11))
+    pos = info['nod_world_pos']
+    pos[..., 1, 0] = .35
+    pos[..., 2, :] = pos.new_tensor([0., .13])
+    info['nod_world_yaw'][..., 2] = torch.pi
+    td.set('next', td.clone())
+    td.set(('next', 'done'), torch.zeros(1, 36, 1, dtype=torch.bool))
+    td['next', 'agents', 'info', 'nod_world_pos'][:, 14, 1] = pos[:, 14, 0]
+    td['next', 'done'][:, 14] = True
+    for manager in (before, after):
+        with torch.no_grad():
+            manager.model.pair_head[-1].weight.zero_()
+            manager.model.pair_head[-1].bias.fill_(-.05)
+
+    recorded = {}
+
+    def record_targets(current, following, next_value, done, gamma, gae_lambda, *, independent):
+        assert independent
+        target, valid, observed, steps = dgppo_targets(
+            current, following, next_value, done, gamma, gae_lambda, independent=independent)
+        recorded.update(target=target, valid=valid)
+        return target, valid, observed, steps
+
+    monkeypatch.setattr(dgppo, 'dgppo_targets', record_targets)
+    old_fit = before.train_on_rollout(td)
+    new_fit = after.train_on_rollout(td)
+    assert new_fit['dgppo_target'] == 1 and new_fit['optimizer_updates'] == 1
+    for group in ('warning', 'matched_safe', 'independent_safe'):
+        assert new_fit[f'pair_peak_fit_{group}'] == old_fit[f'pair_peak_fit_{group}'] > 0
+    current, following, done = after.state(td), after.state(td['next']), td['next', 'done']
+    peak, valid, *_ = pair_peak_targets(current, following, done, 10)
+    assert valid[0, 3, 0, 1] and peak[0, 3, 0, 1] < 0  # Entry is twelve steps away.
+    target = recorded['target']
+    assert target[0, 3, 0, 1] > 0 and target[0, 14, 0, 1] > 0
+    assert target[0, 15, 0, 1] < 0 and target[0, 3, 0, 2] < 0
+    assert not recorded['valid'][..., -2:].any()
+
+    with torch.no_grad():
+        for manager, score in ((before, -.05), (after, .05)):
+            manager.model.pair_head[-1].weight.zero_()
+            manager.model.pair_head[-1].bias.fill_(score)
+    scores = pair_window_scores(before, after, td)
+    combined, _ = summarize_pair_windows({101: scores}, .01)
+    old_value = combined['before']['control_diagnostics']['value']
+    new_value = combined['after']['control_diagnostics']['value']
+    assert old_value['entry_events'] == new_value['entry_events'] == 1
+    assert old_value['entry_events_warned'] == 0 and new_value['entry_events_warned'] == 1
+    assert new_value['median_lead_seconds_detected'] == pytest.approx(.75)
+    assert new_value['opposing_nearby_safe_count'] > 0
+    assert new_value['opposing_nearby_safe_alarm_rate'] == 1.
+    assert combined['after']['control_diagnostics']['residual']['matched_alarm'] is not None
+
+
+def test_residual_calibration_uses_one_strict_threshold_on_unseen_seeds():
+    from scripts.evaluate_cbf_safety_value_refit import calibrate_residual_threshold
+
+    def model(opposing):
+        return dict(
+            entries=dict(index=torch.tensor([0, 0, 1]), lead_seconds=torch.tensor([.6, .2, .4]),
+                         count=2),
+            control_diagnostics=dict(residual=dict(
+                warning=torch.tensor([1., 2., .5]),
+                safe=torch.tensor([0., .5, 1., 2.]),
+                nearby_safe=torch.tensor(opposing),
+                opposing_nearby_safe=torch.tensor(opposing),
+            )),
+        )
+
+    calibration = {101: dict(before=model([1., 1., -1., -1.]), after=model([2., 1., 1., 1.]))}
+    heldout = {404: dict(before=model([1., -1., -1., -1.]), after=model([9., 7., 5., -1.]))}
+    report = calibrate_residual_threshold(calibration, heldout)
+    assert report['threshold'] == 1.
+    assert report['calibration']['after_calibrated']['opposing_nearby_safe_alarm_rate'] == .25
+    result = report['heldout']['after_calibrated']
+    assert result['opposing_nearby_safe_alarm_rate'] == .75
+    assert result['early_warning_recall'] == pytest.approx(1 / 3)
+    assert result['entry_events_warned'] == 1
+    assert result['median_lead_seconds_detected'] == pytest.approx(.2)
+    assert result['mean_lead_seconds_including_missed'] == pytest.approx(.1)
+    with pytest.raises(ValueError, match='disjoint'):
+        calibrate_residual_threshold(calibration, calibration)
 
 
 def test_waypoint_cosine_schedule_tracks_rollouts_and_resumes_adam(tmp_path):

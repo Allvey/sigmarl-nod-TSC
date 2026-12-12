@@ -5,6 +5,7 @@
 
 # Adapted from https://pytorch.org/rl/stable/tutorials/multiagent_ppo.html
 import time
+from pathlib import Path
 
 from termcolor import colored, cprint
 
@@ -81,6 +82,7 @@ from utilities.helper_training import (
     get_path_to_save_model,
     find_the_highest_reward_among_all_models,
     save,
+    save_training_curve,
     compute_td_error,
     get_observation_key,
     delete_files_with_lower_mean_reward,
@@ -236,7 +238,7 @@ def _load_policy_checkpoint(
         if fresh_gate:
             policy.load_state_dict(state_dict, strict=False)
             target = getattr(parameters, "nod_evidence_gate_target", "evidence")
-            print(f"[INFO] Preserved source Actor/message weights; initialized PPO {target} weight at frozen risk prior")
+            print(f"[INFO] Preserved source Actor/message weights; initialized PPO {target} weight at source risk prior")
             return "gate_initialized"
         policy.load_state_dict(state_dict)
         return "loaded"
@@ -317,7 +319,18 @@ def _load_policy_checkpoint(
     return "migrated"
 
 
-def mappo_cavs(parameters: Parameters):
+def mappo_cavs(parameters: Parameters, *, probe_opinion_penalty=False, probe_opinion_attention=False,
+               probe_opinion_alpha_spans=None, probe_opinion_warning_margins=None):
+    opinion_scan = probe_opinion_alpha_spans is not None or probe_opinion_warning_margins is not None
+    probe_only = probe_opinion_penalty or probe_opinion_attention or opinion_scan
+    if parameters.training_init_checkpoint_kind == "best" and not parameters.is_load_model:
+        from utilities.sota_evaluation import select_best_checkpoint
+
+        source_dir = Path(parameters.training_init_checkpoint)
+        _, _, prefix = select_best_checkpoint(source_dir)
+        parameters.training_init_checkpoint = str(source_dir / prefix)
+        parameters.training_init_checkpoint_kind = "prefix"
+        print(f"[INFO] Selected best source checkpoint: {parameters.training_init_checkpoint}")
     control_nod_path = getattr(parameters, "nod_control_checkpoint", "")
     if control_nod_path and not parameters.is_load_model:
         if getattr(parameters, "nod_training_mode", "joint") != "joint":
@@ -575,8 +588,16 @@ def mappo_cavs(parameters: Parameters):
         "The recurrent NOD model must remain detached from PPO"
     )
 
+    frozen_value_path = parameters.safety_value_frozen_checkpoint
+    if frozen_value_path and not parameters.is_load_model:
+        if os.path.realpath(os.path.dirname(frozen_value_path)) == os.path.realpath(parameters.where_to_save):
+            raise ValueError('Frozen Safety Value must be outside the training output directory')
+        if not safety_value_manager.load_if_available(frozen_value_path):
+            raise ValueError(f'Could not load the required frozen Safety Value: {frozen_value_path}')
+        print(f'[INFO] Standalone frozen Safety Value: {frozen_value_path}')
+
     # Check if the directory defined to store the model exists and create it if not
-    if not os.path.exists(parameters.where_to_save):
+    if not probe_only and not os.path.exists(parameters.where_to_save):
         os.makedirs(parameters.where_to_save)
         print(
             colored(
@@ -597,7 +618,7 @@ def mappo_cavs(parameters: Parameters):
         required_suffixes = ('policy', 'critic') + (() if auxiliary_only or parameters.safety_value_fresh_init
                                                  else ('safety_value',)) + (
             ('nod',) if nod_manager.enabled and not control_nod_path
-            and (not local_nod or parameters.nod_freeze_training) else ())
+            and (not local_nod or parameters.nod_freeze_training or parameters.safety_value_actor_finetune) else ())
         for suffix in required_suffixes:
             if not os.path.isfile(prefix + '_' + suffix + '.pth'):
                 raise FileNotFoundError(f'Missing training initialization: {prefix}_{suffix}.pth')
@@ -607,8 +628,12 @@ def mappo_cavs(parameters: Parameters):
         if auxiliary_only and policy_load != 'migrated':
             raise ValueError('Auxiliary-only initialization requires a base-observation-only Actor; '
                              'zero new input columns preserve its behavior while NOD learns')
-        if value_only and policy_load != 'loaded':
-            raise ValueError('Value-only initialization requires the original, unmodified Actor architecture')
+        initialized_attention = (policy_load == 'gate_initialized' and parameters.safety_value_actor_finetune
+                                 and parameters.nod_evidence_target == 'geometric'
+                                 and parameters.nod_evidence_gate_target == 'attention')
+        if ((value_only or parameters.safety_value_actor_finetune)
+                and policy_load != 'loaded' and not initialized_attention):
+            raise ValueError('This initialization requires the original, unmodified Actor architecture')
         critic.load_state_dict(torch.load(prefix + '_critic.pth', map_location=parameters.device))
         _load_nod_if_available(
             control_nod_path or prefix + '_nod.pth', nod_manager, parameters,
@@ -623,11 +648,20 @@ def mappo_cavs(parameters: Parameters):
             with open(prefix + '_data.json', encoding='utf-8') as handle:
                 source_parameters = json.load(handle)['parameters']
             compact_fresh = safety_value_manager.compact
-            if source_parameters.get('is_using_safety_value_shadow', True) and not compact_fresh:
+            if source_parameters.get('is_using_safety_value_shadow', True) and (auxiliary_only or not compact_fresh):
                 raise ValueError('Fresh Value initialization requires a policy/NOD-only source stage')
+            # The CBF reward already uses the same cover circles in the source.
+            # This changes the risk labels recorded by the new shadow sampler.
+            cbf_geometry_transfer = (
+                auxiliary_only and parameters.reward_profile == 'cbf_vehicle'
+                and source_parameters.get('vehicle_risk_geometry') == 'center'
+                and parameters.vehicle_risk_geometry == 'multi_circle'
+            )
             for key in ('n_agents', 'reward_profile', 'road_safety_geometry', 'safety_boundary_margin',
                         'safety_road_scale', 'vehicle_risk_geometry', 'vehicle_circle_count',
                         'vehicle_clearance_buffer'):
+                if key == 'vehicle_risk_geometry' and cbf_geometry_transfer:
+                    continue
                 if source_parameters.get(key) != getattr(parameters, key):
                     raise ValueError(f'Policy-only source differs from control configuration: {key}')
             if compact_fresh:
@@ -636,9 +670,10 @@ def mappo_cavs(parameters: Parameters):
                     safety_value_manager.sampler_state = sampler_checkpoint['sampler_state']
                     safety_value_manager.start_buffer_state = sampler_checkpoint.get('start_buffer_state')
                 value_contract = safety_value_manager.contract
+                frozen = 'Actor/Critic/messages' if auxiliary_only else 'Actor/Critic/NOD'
                 print(f'[INFO] Fresh Safety Value {safety_value_manager.input_mode} '
                       f'({value_contract["observation_dim"]} node / {value_contract["pair_dim"]} pair, '
-                      f'pooling={parameters.safety_value_pooling}); Actor/Critic/NOD fixed')
+                      f'pooling={parameters.safety_value_pooling}); {frozen} fixed')
             else:
                 print('[INFO] Fresh Safety Value; Actor/critic/messages frozen for '
                       f'{parameters.safety_barrier_warmup_batches} Value fitting batches')
@@ -654,7 +689,7 @@ def mappo_cavs(parameters: Parameters):
                 raise ValueError('Value optimizer continuation requires compatible saved Adam state')
             print(f'[INFO] Resumed Safety Value Adam state after {safety_value_manager.rollouts} '
                   f'rollouts; continuing sampling RNG and start buffers')
-        elif finetune or value_only:
+        elif (finetune or value_only) and not safety_value_manager.frozen_for_actor:
             safety_value_manager.updates = safety_value_manager.rollouts = safety_value_manager.frames = 0
             safety_value_manager.barrier_fit_batches = 0
         if parameters.training_init_continue_value_sampling and not resume_value:
@@ -664,12 +699,10 @@ def mappo_cavs(parameters: Parameters):
 
     # Load an existing model or train a new model?
     if parameters.is_load_model:
-        # Load the model with the highest reward in the folder `parameters.where_to_save`
-        highest_reward = find_the_highest_reward_among_all_models(
-            parameters.where_to_save
-        )
-        parameters.episode_reward_mean_current = highest_reward  # Update the parameter so that the right filename will be returned later on
-        if highest_reward is not float("-inf"):
+        if not parameters.is_load_final_model:
+            highest_reward = find_the_highest_reward_among_all_models(parameters.where_to_save)
+            parameters.episode_reward_mean_current = highest_reward
+        if parameters.is_load_final_model or highest_reward != float("-inf"):
             if parameters.is_load_final_model:
                 _load_policy_checkpoint(
                     parameters.where_to_save + "final_policy.pth",
@@ -767,10 +800,11 @@ def mappo_cavs(parameters: Parameters):
             os.path.join(parameters.where_to_save, safety_prefix + "_safety_critic.pth"),
             load_optimizer=parameters.is_continue_train,
         )
-        safety_value_manager.load_if_available(
-            os.path.join(parameters.where_to_save, safety_prefix + "_safety_value.pth"),
-            load_optimizer=parameters.is_continue_train,
-        )
+        value_path = os.path.join(parameters.where_to_save, safety_prefix + "_safety_value.pth")
+        value_loaded = safety_value_manager.load_if_available(
+            value_path, load_optimizer=parameters.is_continue_train)
+        if parameters.safety_value_road_control is not None and not value_loaded:
+            raise ValueError(f'Road Value control requires a compatible trained Value bundle: {value_path}')
         deadlock_manager.load_if_available(
             os.path.join(parameters.where_to_save, safety_prefix + "_deadlock_critic.pth"),
             load_optimizer=parameters.is_continue_train,
@@ -796,9 +830,14 @@ def mappo_cavs(parameters: Parameters):
     envelope_training = ActionEnvelopeTraining(parameters, scenario)
     auxiliary_only = parameters.nod_training_mode == 'auxiliary_only'
     value_only = parameters.nod_training_mode == 'value_only'
+    nod_budget = parameters.nod_auxiliary_training_iters
     if parameters.nod_freeze_training:
         _bind_frozen_nod(nod_manager, safety_value_manager, parameters)
         print('[INFO] NOD weights frozen; online opinions continue evolving')
+    elif parameters.safety_value_actor_finetune:
+        print(f'[INFO] NOD core fitted after PPO on the same rollout: '
+              f'lr={parameters.nod_lr:g}, epochs={parameters.nod_num_epochs}, '
+              f'interval={parameters.nod_update_interval}')
 
     learner_nod_manager = None
     if candidate_only:
@@ -850,6 +889,9 @@ def mappo_cavs(parameters: Parameters):
     # Loading probes and NOD parameter updates invalidate recurrent online
     # state. The next real rollout always starts from a coherent fresh state.
     nod_manager.reset_online_state()
+    if parameters.safety_value_actor_finetune:
+        # Match the task baseline in the frozen-Value and refreshed-Value runs.
+        critic.requires_grad_(False)
 
     collector = SyncDataCollectorCustom(
         env,
@@ -880,6 +922,9 @@ def mappo_cavs(parameters: Parameters):
             batch_size=parameters.minibatch_size,  # We will sample minibatches of this size
         )
 
+    train_task_critic = parameters.safety_value_road_control is None
+    if not train_task_critic:
+        critic.requires_grad_(False)
     loss_module = ClipPPOLoss(
         actor=policy,
         critic=critic,
@@ -930,7 +975,7 @@ def mappo_cavs(parameters: Parameters):
         if id(parameter) not in message_parameter_ids
     ]
     gate_parameter_ids = (
-        {id(p) for p in actor_input_module.evidence_gate.parameters()}
+        {id(p) for p in actor_input_module.evidence_gate.parameters() if p.requires_grad}
         if use_nod_actor and parameters.nod_evidence_gate_mode == "ppo" else set()
     )
     gate_parameters = [p for p in task_parameters if id(p) in gate_parameter_ids]
@@ -943,7 +988,8 @@ def mappo_cavs(parameters: Parameters):
     ]
     if gate_parameters and len(actor_body_parameters) != len(policy_parameter_ids - gate_parameter_ids):
         raise RuntimeError("All Actor/message parameters must be identified for staged gate training")
-    sequence_gate = bool(gate_parameters and parameters.nod_evidence_gate_sequence_length > 1)
+    sequence_gate = (use_nod_actor and parameters.nod_evidence_gate_mode == 'ppo'
+                     and parameters.nod_evidence_gate_sequence_length > 1)
     gate_sequence_generator = torch.Generator(device="cpu").manual_seed(int(parameters.seed or 0) ^ 0x47415445)
     if message_parameters:
         message_lr = float(getattr(parameters, "nod_message_lr", 5e-5))
@@ -986,9 +1032,10 @@ def mappo_cavs(parameters: Parameters):
     pbar = tqdm(total=parameters.n_iters, desc="epi_rew_mean = 0")
     wandb_init_attempted = False
     local_metrics_path = os.path.join(parameters.where_to_save, "training_metrics.jsonl")
-    with open(local_metrics_path, "w", encoding="utf-8"):
-        pass
-    print(f"[INFO] Live training metrics: {local_metrics_path}")
+    if not probe_only:
+        with open(local_metrics_path, "w", encoding="utf-8"):
+            pass
+        print(f"[INFO] Live training metrics: {local_metrics_path}")
 
     episode_reward_mean_list = []
     collision_agents_rate_list = []
@@ -1000,7 +1047,8 @@ def mappo_cavs(parameters: Parameters):
     deadlock_metrics_list = []
     safety_value_metrics_list = []
     shadow_sampler = (DeterministicSafetySampler(parameters, policy, nod_manager, safety_value_manager)
-                      if safety_value_manager.enabled and not candidate_only else None)
+                      if not probe_only and safety_value_manager.enabled and not candidate_only
+                      and not safety_value_manager.frozen_for_actor else None)
 
     t_start = time.time()
     gate_progress = (getattr(actor_input_module.evidence_gate, "training_batches", None)
@@ -1046,10 +1094,31 @@ def mappo_cavs(parameters: Parameters):
                         target_params=priority_module.loss_module.target_critic_params,
                     )
 
+            if opinion_scan:
+                from utilities.nod_marl.dgppo import prepare_dgppo_advantage
+                result = prepare_dgppo_advantage(
+                    safety_value_manager, tensordict_data, loss_module.tensor_keys.advantage,
+                    opinion_alpha_spans=probe_opinion_alpha_spans,
+                    opinion_warning_margins=probe_opinion_warning_margins,
+                )
+                return dict(checkpoint=parameters.training_init_checkpoint, seed=seed,
+                            scenario=parameters.scenario_type, dt=parameters.dt,
+                            rollout_shape=list(tensordict_data.batch_size), **result)
+
             # Keep task GAE/value_target intact except for the Actor advantage.
             # Freeze the new safety signal for all PPO epochs on this rollout.
             barrier_metrics = prepare_barrier_advantage(
-                safety_value_manager, tensordict_data, loss_module.tensor_keys.advantage)
+                safety_value_manager, tensordict_data, loss_module.tensor_keys.advantage,
+                actor_rollouts=pbar.n if frozen_value_path else None)
+            attention_active = bool(gate_parameters) and (
+                not frozen_value_path or bool(barrier_metrics['barrier_ready']))
+            responsibility_weight = (
+                parameters.nod_evidence_gate_supervision_weight
+                if not frozen_value_path or attention_active or probe_opinion_attention else 0.)
+            if probe_opinion_penalty:
+                return {key: value for key, value in barrier_metrics.items()
+                        if key.startswith('opinion_penalty_') or key in {
+                            'barrier_ready', 'barrier_eligible_count', 'barrier_unsafe_count'}}
             barrier_actor_updates = 0
             freeze_actor = (
                 candidate_only
@@ -1058,7 +1127,9 @@ def mappo_cavs(parameters: Parameters):
             envelope_metrics = envelope_training.prepare(
                 tensordict_data, loss_module.tensor_keys.advantage, actor_active=not freeze_actor)
             finetune = parameters.safety_training_mode == 'finetune'
+            fixed_ppo_updates = parameters.safety_finetune_fixed_ppo_updates
             kl_stopped = False
+            kl_limit_exceeded = False
             ppo_updates = 0
             kl_last = kl_max = 0.
             if finetune:
@@ -1072,7 +1143,9 @@ def mappo_cavs(parameters: Parameters):
             scored_snapshot = None
             scored_selection = None
             scored_best = scored_periodic = False
-            if parameters.training_checkpoint_preupdate and not freeze_actor:
+            scored_phase = (not frozen_value_path or
+                            pbar.n >= parameters.safety_barrier_warmup_batches + parameters.dgppo_ramp_batches)
+            if parameters.training_checkpoint_preupdate and not freeze_actor and scored_phase:
                 # Collection is complete but PPO, NOD and Value have not updated
                 # any weights. Save this exact bundle for the score of this rollout.
                 score_done = tensordict_data.get(("next", "agents", "done"))
@@ -1099,7 +1172,7 @@ def mappo_cavs(parameters: Parameters):
                         weights_timing="before_current_rollout_optimization",
                         reward_source="collected_rollout_episode_mean",
                         scored_iteration=int(pbar.n + 1),
-                        policy_update_batches=int(finetune_actor_batches),
+                        policy_update_batches=int(pbar.n if frozen_value_path else finetune_actor_batches),
                         phase="A_only" if gate_only else "joint",
                         raw_reward=scored_reward,
                     )
@@ -1119,11 +1192,46 @@ def mappo_cavs(parameters: Parameters):
                     tensordict_data["td_error"].min() >= 0
                 ), "TD error must be greater than 0"
 
+            if responsibility_weight:
+                responsibility, valid = nod_manager.actor_responsibility_targets(tensordict_data)
+                tensordict_data.set(('agents', 'opinion_target'), responsibility)
+                tensordict_data.set(('agents', 'opinion_target_valid'), valid)
             data_view = tensordict_data.reshape(
                 -1
             )  # Flatten the batch size to shuffle data
             sequence_data = (ordered_gate_windows(tensordict_data, parameters.nod_evidence_gate_sequence_length)
                              if sequence_gate else None)
+            if probe_opinion_attention:
+                probe = sequence_data[:parameters.minibatch_size // parameters.nod_evidence_gate_sequence_length].clone()
+                with torch.no_grad():
+                    cached_z = sequence_data.get(('agents', 'info', 'nod_actor_edge_context'))[..., -1]
+                    replay_z, _ = actor_input_module.replay_opinion_windows(sequence_data)
+                    dist = loss_module.actor.get_dist(probe, params=loss_module.actor_params)
+                    kl = approximate_policy_kl(dist.log_prob(probe.get(('agents', 'action'))),
+                                               probe.get(('agents', 'sample_log_prob')))
+                gradient_norm = 0.
+                calibration_gradient_norm = 0.
+                if gate_parameters:
+                    ppo = loss_module(probe)['loss_objective']
+                    gradients = torch.autograd.grad(ppo, gate_parameters)
+                    gradient_norm = sum(float(g.square().sum()) for g in gradients) ** .5
+                    calibration = actor_input_module.responsibility_supervision_loss(probe)
+                    if calibration is not None:
+                        gradients = torch.autograd.grad(calibration, gate_parameters)
+                        calibration_gradient_norm = sum(float(g.square().sum()) for g in gradients) ** .5
+                return dict(
+                    responsibility_sample_count=int(sequence_data.get(('agents', 'opinion_target_valid')).sum()),
+                    attention_frozen=parameters.nod_evidence_gate_freeze,
+                    max_replay_opinion_error=float((replay_z - cached_z).abs().amax()),
+                    replay_action_kl=float(kl),
+                    attention_ppo_gradient_norm=gradient_norm,
+                    attention_calibration_gradient_norm=calibration_gradient_norm,
+                    attention_weighted_calibration_gradient_norm=(
+                        responsibility_weight * calibration_gradient_norm
+                    ),
+                    opinion_alpha_applied_count=barrier_metrics['opinion_applied_count'],
+                    opinion_alpha_agent_flip_rate=barrier_metrics['opinion_agent_flip_rate'],
+                )
             if sequence_data is None:
                 replay_buffer.extend(data_view)
             action_probe = None
@@ -1170,13 +1278,16 @@ def mappo_cavs(parameters: Parameters):
 
                     loss_vals = loss_module(mini_batch_data)
 
-                    loss_value = (
-                        loss_vals["loss_objective"]
-                        + loss_vals["loss_critic"]
-                        + loss_vals["loss_entropy"]
-                    )
+                    loss_value = loss_vals["loss_objective"]
+                    if train_task_critic:
+                        loss_value = loss_value + loss_vals["loss_critic"]
+                    loss_value = loss_value + loss_vals["loss_entropy"]
 
                     combined_loss = loss_value
+                    if responsibility_weight and gate_parameters:
+                        calibration = actor_input_module.responsibility_supervision_loss(mini_batch_data)
+                        if calibration is not None:
+                            combined_loss = combined_loss + responsibility_weight * calibration
                     if parameters.control_continuity_weight > 0:
                         from utilities.control_continuity import control_continuity_loss
                         continuity_td = mini_batch_data.detach().clone()
@@ -1203,6 +1314,9 @@ def mappo_cavs(parameters: Parameters):
                     optim.zero_grad()
                     combined_loss.backward()
                     freeze_actor_body_gradients(actor_body_parameters, gate_only)
+                    if not attention_active:
+                        for parameter in gate_parameters:
+                            parameter.grad = None
                     if gate_parameters:
                         squared_grad = sum(
                             float(p.grad.detach().square().sum())
@@ -1247,7 +1361,11 @@ def mappo_cavs(parameters: Parameters):
                                 new_log_prob, mini_batch_data.get(('agents', 'sample_log_prob'))))
                         kl_max = max(kl_max, kl_last)
                         if kl_last > parameters.safety_finetune_target_kl:
-                            kl_stopped = True
+                            kl_limit_exceeded = True
+                            if not fixed_ppo_updates:
+                                kl_stopped = True
+                                break
+                        if fixed_ppo_updates and ppo_updates >= fixed_ppo_updates:
                             break
 
                     if priority_module:
@@ -1274,7 +1392,7 @@ def mappo_cavs(parameters: Parameters):
                         replay_buffer.update_tensordict_priority(mini_batch_data)
                         if barrier_metrics['barrier_active'] or envelope_metrics['envelope_active']:
                             mini_batch_data.set(loss_module.tensor_keys.advantage, frozen_advantage)
-                if kl_stopped:
+                if kl_stopped or (fixed_ppo_updates and ppo_updates >= fixed_ppo_updates):
                     break
             if finetune:
                 finetune_actor_batches += int(ppo_updates > 0)
@@ -1283,6 +1401,13 @@ def mappo_cavs(parameters: Parameters):
                 barrier_metrics.update(finetune_ppo_updates=float(ppo_updates),
                                        finetune_kl_last=kl_last, finetune_kl_max=kl_max,
                                        finetune_kl_stopped=float(kl_stopped))
+                if fixed_ppo_updates:
+                    barrier_metrics.update(finetune_ppo_update_budget=float(fixed_ppo_updates),
+                                           finetune_kl_limit_exceeded=float(kl_limit_exceeded))
+            if frozen_value_path:
+                barrier_metrics['joint_ppo_updates'] = float(ppo_updates)
+                if attention_active and ppo_updates and gate_progress is not None:
+                    gate_progress.add_(1)
             if action_probe is not None:
                 with torch.no_grad():
                     after_mode = loss_module.actor.get_dist(action_probe, params=loss_module.actor_params).mode
@@ -1321,8 +1446,10 @@ def mappo_cavs(parameters: Parameters):
             training_nod_manager = (
                 learner_nod_manager if candidate_only else nod_manager
             )
+            auxiliary_nod_frozen = nod_budget is not None and pbar.n >= nod_budget
+            nod_frozen = parameters.nod_freeze_training or auxiliary_nod_frozen
             should_update_nod = (pbar.n % nod_update_interval) == 0 and (
-                candidate_only or not parameters.nod_freeze_training
+                candidate_only or not nod_frozen
             )
             if should_update_nod:
                 last_nod_metrics = training_nod_manager.train_on_rollout(
@@ -1334,15 +1461,33 @@ def mappo_cavs(parameters: Parameters):
                 last_nod_metrics["optimizer_updates"] = 0.0
                 last_nod_metrics["update_skipped"] = 1.0
             last_nod_metrics['training_frozen'] = float(
-                parameters.nod_freeze_training and not candidate_only
+                nod_frozen and not candidate_only
             )
-            last_nod_metrics['behavior_nod_frozen'] = float(
-                parameters.nod_freeze_training
-            )
+            last_nod_metrics['behavior_nod_frozen'] = float(nod_frozen)
+            if nod_budget is not None and pbar.n + 1 == nod_budget:
+                nod_manager.model.requires_grad_(False)
+                nod_manager.optimizer.zero_grad(set_to_none=True)
+                print(f'[INFO] NOD frozen after round {nod_budget}; Safety Value fitting continues')
             last_nod_metrics['candidate_only'] = float(candidate_only)
+            if responsibility_weight:
+                with torch.no_grad():
+                    cached_z = sequence_data.get(('agents', 'info', 'nod_actor_edge_context'))[..., -1]
+                    active = sequence_data.get(('agents', 'info', 'nod_evidence_gate_context'))[..., -1].bool()
+                    target = sequence_data.get(('agents', 'opinion_target'))
+                    valid = sequence_data.get(('agents', 'opinion_target_valid'))
+                    replay_z, _ = actor_input_module.replay_opinion_windows(sequence_data)
+                    last_nod_metrics.update(
+                        responsibility_sample_count=float(valid.sum()),
+                        attention_frozen=float(parameters.nod_evidence_gate_freeze),
+                        opinion_replay_delta_abs=float((replay_z - cached_z)[active].abs().mean()) if active.any() else 0.,
+                        responsibility_brier_before=float((0.5 * (1 + cached_z[valid]) - target[valid]).square().mean())
+                        if valid.any() else 0.,
+                        responsibility_brier_after=float((0.5 * (1 + replay_z[valid]) - target[valid]).square().mean())
+                        if valid.any() else 0.,
+                    )
             if gate_parameters:
                 last_nod_metrics.update(
-                    evidence_gate_ppo_updates=float(ppo_updates),
+                    evidence_gate_ppo_updates=float(ppo_updates if attention_active else 0),
                     actor_message_grad_norm_mean=(sum(message_grad_norms) / len(message_grad_norms)
                                                   if message_grad_norms else 0.0),
                     actor_message_parameter_delta_l2=sum(
@@ -1357,7 +1502,8 @@ def mappo_cavs(parameters: Parameters):
                     ) ** 0.5,
                     evidence_gate_only_phase=float(gate_only),
                     control_weight_target_attention=float(parameters.nod_evidence_gate_target == "attention"),
-                    evidence_gate_training_batches=float(finetune_actor_batches),
+                    evidence_gate_training_batches=float(
+                        gate_progress.item() if gate_progress is not None else finetune_actor_batches),
                     evidence_gate_replay_sequence_length=float(parameters.nod_evidence_gate_sequence_length),
                     evidence_gate_preupdate_kl=gate_preupdate_kl,
                     evidence_gate_body_parameter_delta_l2=sum(
@@ -1448,7 +1594,7 @@ def mappo_cavs(parameters: Parameters):
             deadlock_metrics_list.append(deadlock_metrics)
             safety_value_metrics = (
                 {"enabled": float(safety_value_manager.enabled), "training_frozen": 1.0}
-                if candidate_only
+                if candidate_only or safety_value_manager.frozen_for_actor
                 else safety_value_manager.train_on_rollout(shadow_data)
                 if shadow_sampler
                 else {}
@@ -1554,6 +1700,9 @@ def mappo_cavs(parameters: Parameters):
                             scored_snapshot, save_data.to_dict(),
                         )
                         delete_files_with_lower_mean_reward(parameters)
+                        pbar.write(f"[INFO] Iteration {scored_selection['scored_iteration']}: "
+                                   f"saved best checkpoint {parameters.model_name} "
+                                   f"(reward {aligned_best_score:.4f})")
                     if scored_periodic:
                         periodic_directory = os.path.join(parameters.where_to_save, 'iterations',
                             f"iteration{scored_selection['scored_iteration']:04d}") + os.sep
@@ -1693,6 +1842,9 @@ def mappo_cavs(parameters: Parameters):
     finally:
         if shadow_sampler:
             shadow_sampler.close()
+        if probe_only:
+            collector.shutdown()
+            pbar.close()
 
     if candidate_only or auxiliary_only or value_only or parameters.safety_value_opinion_context or safety_value_manager.compact:
         # Candidate quality is independent of the frozen behavior reward, so
@@ -1716,6 +1868,7 @@ def mappo_cavs(parameters: Parameters):
                     reward_source='last_rollout_before_final_optimization_not_final_model_score',
                     completed_iterations=len(episode_reward_mean_list),
                     initialization=parameters.training_init_checkpoint,
+                    frozen_safety_value_initialization=parameters.safety_value_frozen_checkpoint,
                     bundle=('final_policy_critic_nod_safety_value' if safety_value_manager.enabled
                             else 'final_policy_critic_nod'),
                     road_geometry=parameters.road_safety_geometry,
@@ -1754,6 +1907,11 @@ def mappo_cavs(parameters: Parameters):
             priority_module.critic.state_dict(),
             parameters.where_to_save + "final_priority_critic.pth",
         )
+
+    if parameters.training_checkpoint_preupdate and math.isfinite(aligned_best_score):
+        curve_path = os.path.join(parameters.where_to_save,
+                                  f"reward{aligned_best_score:.2f}_training_process.pdf")
+        save_training_curve(curve_path, episode_reward_mean_list, collision_total_rate_list)
 
     print(
         colored("[INFO] All files have been saved under:", "black"),

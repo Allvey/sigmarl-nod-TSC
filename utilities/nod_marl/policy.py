@@ -215,12 +215,13 @@ class NODActorInputModule(TensorDictModuleBase):
             message_scale=float(message_scale),
         )
         if evidence_gate_mode == "ppo":
-            if opinion_mode != "online" or nod_manager.evidence_target != "future":
-                raise ValueError("PPO evidence gate requires online future evidence")
-            if not getattr(nod_manager.parameters, "nod_freeze_training", False):
-                raise ValueError("PPO evidence gate requires a frozen NOD predictor")
-            # A separate actor submodule avoids registering the frozen NOD
-            # encoder/head in the PPO optimizer or its functional parameters.
+            if opinion_mode != "online":
+                raise ValueError("PPO evidence gate requires online opinions")
+            if not (getattr(nod_manager.parameters, "nod_freeze_training", False)
+                    or getattr(nod_manager.parameters, "safety_value_frozen_checkpoint", None)
+                    or getattr(nod_manager.parameters, "safety_value_actor_finetune", False)):
+                raise ValueError("PPO evidence gate requires a supported NOD predictor profile")
+            # Keep the NOD encoder/head outside the PPO optimizer.
             # This optional CPU-initialized module must not advance the shared
             # policy/action RNG relative to the existing fixed-weight branch.
             with torch.random.fork_rng(devices=[]):
@@ -229,6 +230,9 @@ class NODActorInputModule(TensorDictModuleBase):
                     float(evidence_gate_max_logit_shift),
                     target=evidence_gate_target,
                 )
+            self.evidence_gate.requires_grad_(
+                not getattr(nod_manager.parameters, "nod_evidence_gate_freeze", False)
+            )
             if evidence_gate_sequence_length > 1 or evidence_gate_only_iters > 0:
                 # Persist phase progress with the corresponding policy weights,
                 # including when a best intermediate checkpoint is selected.
@@ -343,6 +347,27 @@ class NODActorInputModule(TensorDictModuleBase):
             continuation[:, 1:] &= ~terminal[:, :-1, None, None]
         return continuation
 
+    def replay_opinion_windows(self, tensordict):
+        """Recompute z on ordered windows without changing the rollout cache."""
+        gate_context = tensordict.get(NOD_EVIDENCE_GATE_CONTEXT_KEY).detach()
+        collected_z = tensordict.get(NOD_ACTOR_EDGE_CONTEXT_KEY)[..., -1].detach()
+        if gate_context.shape[1] > self.evidence_gate_sequence_length:
+            raise ValueError("Gate replay window exceeds configured sequence length")
+        continuation = self._sequence_continuation(tensordict, gate_context, collected_z)
+        return replay_evidence_sequence(
+            gate_context, collected_z, continuation, self.evidence_gate, self._gate_solver_kwargs,
+        )
+
+    def responsibility_supervision_loss(self, windows):
+        """Calibrate the same reconstructed opinions the Actor consumes."""
+        valid = windows.get(("agents", "opinion_target_valid"))
+        if not valid.any():
+            return None
+        z, _ = self.replay_opinion_windows(windows)
+        rho = (0.5 * (1 + z[valid])).clamp(1e-6, 1 - 1e-6)
+        target = windows.get(("agents", "opinion_target"))[valid]
+        return torch.nn.functional.binary_cross_entropy(rho, target)
+
     def forward(self, tensordict):
         observation = tensordict.get(self.observation_key)
         context_ready = self._ready(tensordict)
@@ -404,13 +429,7 @@ class NODActorInputModule(TensorDictModuleBase):
             sequence_replay = (context_ready and self.evidence_gate_sequence_length > 1
                                and gate_context.ndim == 5)
             if sequence_replay:
-                if gate_context.shape[1] > self.evidence_gate_sequence_length:
-                    raise ValueError("Gate replay window exceeds configured sequence length")
-                continuation = self._sequence_continuation(tensordict, gate_context, edge_context[..., -1])
-                replay_z, weight = replay_evidence_sequence(
-                    gate_context, edge_context[..., -1], continuation,
-                    self.evidence_gate, self._gate_solver_kwargs,
-                )
+                replay_z, weight = self.replay_opinion_windows(tensordict)
                 edge_context = torch.cat([edge_context[..., :-1], replay_z.unsqueeze(-1)], -1)
             else:
                 weight = self.evidence_gate(gate_context)
